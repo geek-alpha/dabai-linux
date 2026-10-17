@@ -410,8 +410,8 @@ export default (function init(App: AppKernel) {
     pollTimer = setTimeout(() => { pollTimer = null; requestTasks(); }, 15000);
   }
 
-  function requestTasks() {
-    if (boardQuiet) return;
+  function requestTasks(force?: boolean) {
+    if (boardQuiet && !force) return;
     fetch('/api/tasks').then(r => r.json()).then(data => {
       if (data && data.ok) {
         tasks = data.tasks || [];
@@ -441,6 +441,11 @@ export default (function init(App: AppKernel) {
     }).catch(() => {});
     schedulePoll();
   }
+
+  /** ws 重连后补一轮任务快照：断线期间的 task_event 全丢了。
+   *  强制绕过 boardQuiet —— 聊天全屏时大屏虽不可见，但状态必须补上，
+   *  否则退出全屏那一刻看到的是断线前的旧进度。 */
+  App.taskBoardRefresh = function taskBoardRefresh() { requestTasks(true); };
 
   let dirty = true;
   function markDirty() { dirty = true; }

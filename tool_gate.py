@@ -32,25 +32,35 @@ _SETTINGS_PATH = BASE_DIR / "settings.json"
 
 
 def perm_key(tool_name: str, arguments: dict) -> str:
-    """永久白名单键：按『高危判定单元』而非签名——同一工具同一危险模式归一类。
+    """永久白名单键：按『动作签名』归类，而不是按『危险模式』整类放行。
 
-    用户点『总是允许』的语义是『这类操作以后别再问』，不是『这一次放行』：
-    rm -rf 的签名随参数变，但危险模式只有一个。三类：
-      tool:<名>      HIGHRISK_TOOLS 命中的整工具
-      shell:<i>      第 i 条危险 shell 模式（含 rm -rf / git push -f 等）
-      overwrite:<名> 带覆盖/强推参数的工具
+    为什么不是按危险模式：旧实现把 shell 高危命令的永久键定为 `shell:<i>`
+    （第 i 条危险正则），于是用户对一次 `rm -rf /tmp/foo` 点过『总是允许』之后，
+    此后**任意**命中同一正则的命令（`rm -rf ~/projects` 也一样）都不再弹确认——
+    授权粒度从「这一次」被放大成「这一整类」，与用户点按钮时的真实意图不符。
+    实测本机 settings.json 里已积了 `shell:0`（rm -rf）、`shell:1`（git push -f）
+    两条这类整类放行。
+
+    现在的三类键都带签名，语义收敛为「这个动作以后别再问」：
+      tool:<名>            HIGHRISK_TOOLS 命中的整工具（工具粒度本身即语义单元）
+      shell:<i>:<签名>      第 i 条危险模式 + 该次调用的规范化参数
+      overwrite:<名>:<签名> 带覆盖/强推参数的工具 + 该次调用的规范化参数
     未命中任何高危 → 返回空串（不需要永久白名单）。
+
+    注意：旧格式的 `shell:<i>` / `overwrite:<名>` 键在新格式下不再命中，
+    会自然失效（fail-closed，下次重新征询授权）。它们仍留在 settings.json 里，
+    可在管理面板用 remove_permanent 清掉。
     """
     if tool_name in HIGHRISK_TOOLS:
         return f"tool:{tool_name}"
-    if tool_name in ("shell_run", "shell", "exec", "sh"):
+    if tool_name in _SHELL_TOOLS:
         cmd = _shell_arg(arguments)
         for i, pat in enumerate(_HIGHRISK_SHELL_PATTERNS):
             if pat.search(cmd):
-                return f"shell:{i}"
+                return f"shell:{i}:{signature(tool_name, arguments)}"
     if tool_name == "code_create_file" and any(
             bool(arguments.get(k)) for k in _OVERWRITE_ARGS):
-        return f"overwrite:{tool_name}"
+        return f"overwrite:{tool_name}:{signature(tool_name, arguments)}"
     return ""
 
 
@@ -131,9 +141,15 @@ def _perm_desc(key: str, meta: dict) -> str:
     if key.startswith("tool:"):
         return f"工具 {tool}：同类不可逆操作不再询问"
     if key.startswith("shell:"):
-        return f"shell 命令命中第 {key.split(':', 1)[1]} 条危险模式：不再询问"
+        parts = key.split(":", 2)
+        if len(parts) == 3:
+            return f"shell 第 {parts[1]} 条危险模式的具体命令：不再询问"
+        # 旧格式（无签名）：整类放行，已不再生效
+        return f"shell 第 {key.split(':', 1)[1]} 条危险模式整类放行（旧格式，已失效）"
     if key.startswith("overwrite:"):
-        return f"工具 {tool} 带覆盖/强推参数：不再询问"
+        if key.count(":") >= 2:
+            return f"工具 {tool} 对同一文件的覆盖：不再询问"
+        return f"工具 {tool} 带覆盖/强推参数整类放行（旧格式，已失效）"
     return f"永久信任 {tool or key}"
 
 
@@ -149,6 +165,13 @@ HIGHRISK_TOOLS: FrozenSet[str] = frozenset({
     # 对用户可见的对外动作（发消息/发通知）
     "send_message", "sched_run_now",
 })
+
+# ---------- shell 类工具：命令参数名不统一，走 _shell_arg 提取 ----------
+# 单独抽成常量：perm_key / evaluate 两处都要判「这是不是 shell 类工具」，
+# 各写一份字面量迟早漂移——漂了就会出现「evaluate 要求确认、perm_key 却不给键」
+# 这种永久白名单点不上的哑火。
+_SHELL_TOOLS: FrozenSet[str] = frozenset({"shell_run", "shell", "exec", "sh"})
+
 
 # ---------- shell 危险模式：命令里出现即 ask ----------
 # 只拦「磁盘级不可逆」——rm -rf、强制重置、格式化、覆盖设备。
@@ -244,7 +267,7 @@ def evaluate(
             return "deny", _broke, sig
         if tool_name in HIGHRISK_TOOLS:
             return "ask", _ask_reason(tool_name, arguments), sig
-        if tool_name in ("shell_run", "shell", "exec", "sh"):
+        if tool_name in _SHELL_TOOLS:
             cmd = _shell_arg(arguments)
             if any(p.search(cmd) for p in _HIGHRISK_SHELL_PATTERNS):
                 return "ask", _ask_reason(tool_name, arguments), sig

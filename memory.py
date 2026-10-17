@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Optional
 import re
 
+import task_registry  # 后台任务强引用登记（防 fire-and-forget 协程被 GC 静默回收）
+
 logger = logging.getLogger("memory")
 
 BASE_DIR = Path(__file__).parent.resolve()
@@ -1944,7 +1946,7 @@ class ChatMemory:
         并按最新摘要范围增量补做，不会重复覆盖同一区间）。
         """
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()  # 无运行中的事件循环则 spawn 会失败，先探测
         except RuntimeError:
             logger.warning("无事件循环，摘要生成跳过（下个触发点会补做）")
             return False
@@ -1956,17 +1958,9 @@ class ChatMemory:
                 else:
                     await self._maybe_summary_body()
 
-        task = loop.create_task(_job())
-
-        def _on_done(t: asyncio.Task) -> None:
-            try:
-                exc = t.exception()
-                if exc is not None:
-                    logger.warning(f"后台摘要任务异常: {exc}")
-            except (asyncio.CancelledError, Exception):
-                pass
-
-        task.add_done_callback(_on_done)
+        # 登记强引用：旧写法 `loop.create_task(_job())` 的返回值随函数返回即失引用，
+        # 事件循环只持弱引用，摘要任务可能在 await 期间被 GC 掉（静默不执行）。
+        task_registry.spawn(_job(), name="memory-summary")
         return True
 
     async def _maybe_summary_body(self):
@@ -2572,10 +2566,9 @@ class ChatMemory:
                     await self.save_user_memory(memory, importance=0.7)
                     logger.info(f"提取用户记忆: {memory}")
 
-        # 在后台线程执行
-        import asyncio as _asyncio
+        # 后台执行，登记强引用防 GC 回收（旧写法裸 create_task 无引用）
         try:
-            _asyncio.create_task(_save())
+            task_registry.spawn(_save(), name="memory-extract")
         except Exception:
             pass
 

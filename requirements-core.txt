@@ -25,32 +25,34 @@
 # ---- 启动必需：缺任意一个 server.py 都起不来 ----
 # 判据：deps_audit 扫 server.py 的 import 图，以下 6 项有静态 import；
 # python-multipart 由 FastAPI 加载 File/UploadFile 时按名需要，算间接依赖。
-fastapi
-uvicorn
-python-multipart   # server.py:41 顶层 import FastAPI 的 UploadFile/File，加载期就要它
-starlette
-edge-tts
-openai
-requests
+# 版本按本机 venv 实测锁定（== 精确锁，保证新机器装出与开发机一致的环境）。
+# 升版流程：改这里 → python3 tools/deps_audit.py --gate → 起服务自检。
+fastapi==0.141.1
+uvicorn==0.53.0
+python-multipart==0.0.32   # server.py:41 顶层 import FastAPI 的 UploadFile/File，加载期就要它
+starlette==1.7.0
+edge-tts==7.2.8
+openai==3.19.0
+requests==2.34.2
 
 # ---- 能力依赖：缺了对应功能降级，不阻塞启动 ----
-websockets         # uvicorn 的 WebSocket 实现；缺了网页实时对话连不上
-uvloop; sys_platform != "win32"     # 事件循环加速（Windows 上 PyPI 没有 wheel）
-httptools; sys_platform != "win32"  # HTTP 解析加速（需 C 编译）
-aiohttp            # code_ops 远程工作区 / CLI 远程调用
-numpy              # 技能数值计算（android 校验、appearance 姿态）与图像工具
-httpx
-certifi
-Pillow
-yt_dlp
-tree_sitter
-mss
-netifaces
-gradio_client
-playwright
-cryptography    # 联邦签名首选后端（peer_ledger.py，缺了退回 HMAC 并标注降级）
-pypdf           # attach_text.py:56 PDF 附件正文提取
-qrcode          # server.py:1818 手机配对二维码
+websockets==17.1         # uvicorn 的 WebSocket 实现；缺了网页实时对话连不上
+uvloop; sys_platform != "win32"     # 事件循环加速（Windows 上 PyPI 没有 wheel，本机未实测故不锁版本）
+httptools; sys_platform != "win32"  # HTTP 解析加速（需 C 编译；同上，本机未实测）
+aiohttp==3.14.3          # code_ops 远程工作区 / CLI 远程调用
+numpy==2.5.3             # 技能数值计算（android 校验、appearance 姿态）与图像工具
+httpx==0.28.1
+certifi==2026.7.22
+Pillow==12.3.0
+yt_dlp==2026.8.19
+tree_sitter==0.26.0
+mss==10.2.0
+netifaces==0.11.0
+gradio_client==2.7.1
+playwright==1.63.0
+cryptography==50.0.1    # 联邦签名首选后端（peer_ledger.py，缺了退回 HMAC 并标注降级）
+pypdf==6.19.0           # attach_text.py:56 PDF 附件正文提取
+qrcode==8.2             # server.py:1818 手机配对二维码
 
 # ---- 可选：装不上不影响核心 ----
 # pyautogui      截屏/自动化兜底；Windows 直接可用，Linux 需 python3-xlib（截屏另有 mss 兜底）

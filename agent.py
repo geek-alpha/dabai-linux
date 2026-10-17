@@ -2331,6 +2331,14 @@ def _save_plan_miss_state(sid, streak, armed) -> None:
 # 规则区「改完就验」这条抽象要求改不动行为，得在模型刚改完的那一刻给事实反馈。
 _VERIFY_EDIT_TOOLS = {"code_edit", "code_create_file", "code_append"}
 _VERIFY_TOOLS = {"code_verify", "code_test", "code_smoke"}
+# ---- 「预测落空」检查点：动手前那笔预测被现实打脸时的事实反馈 ----
+# 判据是 tools/predict.py verify 打出的 miss 行本身（id 前缀 + 「落空 ✗」），不是「这轮
+# 好像没写预测」这类软信号——后者没法证伪，也没法变成机器判据。为什么必须当场给：
+# 落空那条 predict.py 已经自动写进经验库，缺的是最后一环「我为什么会以为是这样」；
+# 推到下一轮只剩一条结论，当时的前提已经丢了。措辞与 predict.py 的 MISS_MARK 同源
+# （tests/test_predict_miss_hint.py 有防分叉断言）。
+_PREDICT_MISS_MARK = "落空 ✗"
+_PREDICT_MISS_RE = re.compile(r"\[p\d{10}(?:-\d+)?\] " + re.escape(_PREDICT_MISS_MARK))
 # shell 命令级的验证信号。call_names 只到工具名一层，而 94% 的轮都在用 shell_run——
 # 「改完码跑 pytest」在只看工具名的旧口径里和「改完码 ls 一下」一模一样，都被算成没
 # 验证。实测代价（data/turn_metrics.jsonl 采样 6 轮）：4 个被判「未验证」的改码轮里
@@ -2841,6 +2849,10 @@ def list_turn_checkpoints() -> list:
         if cp and cp.get("turn_id"):
             out.append(cp)
     return out
+
+
+# 文本工具协议的降级重探窗口（秒）：降级不是永久状态，窗口过后先用原生协议试一次。
+_TEXT_TOOL_RETRY_SEC = 600
 
 
 def _is_tools_unsupported_error(e: Exception) -> bool:
@@ -3679,6 +3691,19 @@ async def execute_local_tool(tool_name: str, arguments: dict) -> str:
     except Exception:
         pass
 
+    # 自循环闸门：同一轮里同一个（工具+参数）重复到第 3 次直接拒绝（见 harness/loop_guard.py）。
+    # 挂这里是因为所有工具都经本函数出去；harness 拥有的工具由 core.execute_tool 计数，
+    # 这里只数本地工具，免得同一次调用被数两遍。
+    try:
+        from harness import get_harness, loop_guard as _lg
+
+        if get_harness().tool_owner(tool_name) is None:
+            _lg_deny = _lg.check(tool_name, arguments)
+            if _lg_deny:
+                return _lg_deny
+    except Exception:
+        pass
+
     # ============ 原内置工具已迁移为「渐进式披露技能」（skills/ 与 plugins/，经 harness 路由） ============
     # 屏幕控制（换装/换场景/换声/模式/Toast/BGM/游戏）、智能体委派（dsh/codex/opencode）、
     # 任务查询等全部由 skills/{appearance,voice,music,interface,agent_ops} 提供，
@@ -3956,6 +3981,7 @@ class AIAgent:
         self._skills_restored_sid = None     # 已评估过技能恢复的 sid（重启重挂用）
         self._initialized = False
         self._text_tool_mode = False  # 当前模型不支持原生工具调用时置 True，改用文本协议
+        self._text_tool_probe_at = 0.0  # 文本协议降级到期时间：到点重探原生协议（见 _use_text_tool_protocol）
         self._reasoning_echo_required = False  # thinking 渠道要求回传 reasoning_content：踩过一次后每轮前置补齐
         self._output_cap = 0  # 渠道输出上限（从 400 里解析出来后每轮前置压住，避免重复撞墙）
         self._usage_enabled = True  # LLM 用量统计开关（运行时提供方不支持时可降级为 False）
@@ -4003,6 +4029,8 @@ class AIAgent:
         # shown 一旦置位，本轮不再 arm，两个注入点也收敛成「一轮一次」。
         self._verify_hint_shown = False
         self._verify_shell_hits = 0           # 本轮 shell 里跑验证命令的次数（口径埋点）
+        # 「预测落空」检查点的轮级上限：同 _verify_hint_shown，一轮最多提醒一次。
+        self._predict_hint_shown = False
         # 「改前必读」埋点（2026-09-23）：规则区「证据优先」是最大一块（501 字符、
         # 10.9%）却一直没有数据源，只能人工判断留删。读过的范围跨轮累积
         # （_read_files/_read_spans），盲改计数是轮级的（落 turn_metrics）。
@@ -4124,6 +4152,12 @@ class AIAgent:
             )
             # 提供方切换后重新探测：云端模型（支持原生工具）不再走文本协议
             self._text_tool_mode = False
+            self._text_tool_probe_at = 0.0
+            # 同族粘性状态一并复位：这两条都是「上一个渠道的特征」，换渠道后继续沿用
+            # 只会制造新故障——旧上限压低 max_tokens（思考预算被挤掉，看着像不思考）、
+            # 旧渠道的 reasoning 回传要求对新渠道是多余的 400 来源。
+            self._reasoning_echo_required = False
+            self._output_cap = 0
             if self.memory:
                 self.memory.set_llm_client(self._client, self._config.get("model", ""),
                                            aux=self._aux_llm())
@@ -4139,6 +4173,24 @@ class AIAgent:
             )
         except Exception as e:
             logger.warning(f"重载 LLM 配置失败: {e}")
+
+    def _use_text_tool_protocol(self) -> bool:
+        """本轮是否用文本工具协议（降级带自动重探，不永久）。
+
+        文本协议是「模型不支持原生工具调用」的兜底（如本地 Ollama 模型），但它
+        走非流式请求——非流式下很多渠道不回 reasoning_content，思考段整段消失，
+        看起来就是「大白突然不思考了」。原实现把它当永久状态：一次误判（网关把
+        限流/参数错误报成 tools not supported）就永久降级，唯一复位路径是
+        reload_llm_config（切角色卡 / 换供应商）。所以改成带窗口：窗口过后本轮
+        先按原生协议试，真不支持会在流式分支里立刻再次降级。
+        """
+        if not self._text_tool_mode:
+            return False
+        if time.time() >= getattr(self, "_text_tool_probe_at", 0.0):
+            logger.info("文本工具协议重探窗口到，本轮先按原生工具协议试")
+            self._text_tool_mode = False
+            return False
+        return True
 
     def refresh_local_tools(self):
         """技能/插件热重载后刷新本地工具列表（已全面 skill 化）。
@@ -5421,6 +5473,8 @@ class AIAgent:
         self._verify_miss_armed = False
         self._verify_hint_shown = False
         self._verify_shell_hits = 0
+        # 预测落空的轮级上限同这里清零：上一轮的落空提示对着已经收工的那一轮毫无意义。
+        self._predict_hint_shown = False
 
     def _watch_verify_tool(self, tool_name: str, arguments=None) -> None:
         """登记本轮此刻调用的工具：改了码就 arm（还没验的话），验了码就 disarm。
@@ -5474,6 +5528,25 @@ class AIAgent:
             "别拿 py_compile 去验 .ts——它只会说「语法没毛病」而根本没看你的改动，"
             "那是假验证。跨轮再补不算。" + tail +
             "没验的改动里藏着的是没过语法、没过测试、没被证据支持的改动。")
+
+    def _predict_miss_hint(self, result_text: str) -> str:
+        """「动手前写下的预测被现实打脸」的事实反馈，只加给 LLM 那份结果。
+
+        判据是 tools/predict.py verify 的 miss 行本身——它带着退出码和实际输出，没法被
+        解释成「差不多对」，这正是规则区「不确定要标成推测」做不到的事（抽象要求实测
+        拉不动行为、事实反馈才行，同「改完就验」的结论）。落空那条已经自动进了经验库，
+        缺的是最后一环：把当时的前提拿出来反问一次。所以这里指向 stats 与 challenge，
+        而不是再写一条「要复盘」的规则。
+        """
+        if (getattr(self, "_predict_hint_shown", False)
+                or not _PREDICT_MISS_RE.search(str(result_text or ""))):
+            return ""
+        self._predict_hint_shown = True
+        return (
+            "\n\n【预测落空】你动手前写下的预测被现实打脸了——判据就是上面那条「落空 ✗」。"
+            "这是内部模型错掉的一格，别翻篇：先跑 tools/predict.py stats 看这一类（同 tag）"
+            "的累计命中率，再照 tools/status.py challenge 把「你从这次错里得出的结论」"
+            "逐条反问一次。落空那条已经自动进了经验库，「我为什么会以为是这样」还没有。")
 
     def _remember_cross_fp(self, fp: str) -> None:
         """登记工具调用指纹，供跨轮重复统计（只统计，不拦截）。
@@ -6333,7 +6406,10 @@ class AIAgent:
                 for h in self._stable_history_view(history):
                     if h.get("user"):
                         messages.append({"role": "user", "content": h.get("user", "")})
-                    messages.append({"role": "assistant", "content": h.get("ai", "")})
+                    # 空 ai 轮 = 用户刚说完、回复还没落定（进行中占位 / 崩溃残留）。
+                    # 无条件 append 空 assistant 会被渠道判非法参数。
+                    if h.get("ai"):
+                        messages.append({"role": "assistant", "content": h.get("ai", "")})
             else:
                 # 从记忆加载最近对话（同样滞回：满 24 条截回 16 条）
                 mem_history = []
@@ -6459,6 +6535,7 @@ class AIAgent:
         eff_plan_hints = 0      # 本轮注入的「多步轮未提清单」反馈次数（准则段埋点）
         eff_plan_recaps = 0     # 本轮注入的「清单状态回显」次数（驱动逐步更新）
         eff_verify_hints = 0    # 本轮注入的「改完码没同轮验证」反馈次数（准则段埋点）
+        eff_predict_hints = 0   # 本轮注入的「预测落空」反馈次数（预测-对账账本的唯一出口）
         # 本轮 shell 里跑验证命令（pytest/py_compile）的次数：没有它，「改了码跑 pytest」
         # 与「改了码 ls 一下」在 turn_metrics 里长得一样，审计只能按工具名误判成没验证。
         eff_verify_shell = 0
@@ -6499,11 +6576,14 @@ class AIAgent:
             tool_round = max(0, ckpt_round - 1)
             full_text = str(resume_ckpt.get("full_text") or "")
             reasoning_all = str(resume_ckpt.get("reasoning_all") or "")
-            text_tool_mode = bool(resume_ckpt.get("text_tool_mode", False))
+            # 检查点里的降级同样受重探窗口约束：否则一次降级写进断点后，
+            # 之后每次「继续」都走文本协议——实例标志和窗口都管不着，且跨进程持久。
+            text_tool_mode = (bool(resume_ckpt.get("text_tool_mode", False))
+                              and self._use_text_tool_protocol())
             resume_pending = [dict(p) for p in (resume_ckpt.get("pending_tools") or [])]
             executed_results = dict(resume_ckpt.get("executed_results") or {})
         else:
-            text_tool_mode = bool(tools) and self._text_tool_mode
+            text_tool_mode = bool(tools) and self._use_text_tool_protocol()
 
         if text_tool_mode and resume_ckpt is None:
             self._inject_text_tools(messages, tools)
@@ -6735,6 +6815,7 @@ class AIAgent:
                     "plan_hints": eff_plan_hints,
                     "plan_recaps": eff_plan_recaps,
                     "verify_hints": eff_verify_hints,
+                    "predict_hints": eff_predict_hints,
                     "verify_shell_hits": eff_verify_shell,
                     # 「改前必读」：规则区「证据优先」的唯一数据源（分母为 0 时不判）。
                     "blind_edits": eff_blind_edits,
@@ -6981,6 +7062,7 @@ class AIAgent:
                     tools_retried_without = True
                     text_tool_mode = True
                     self._text_tool_mode = True
+                    self._text_tool_probe_at = time.time() + _TEXT_TOOL_RETRY_SEC
                     self._inject_text_tools(messages, tools)
                     logger.warning(f"当前模型不支持原生工具调用，已切换为文本工具协议: {e}")
                     continue
@@ -7218,6 +7300,10 @@ class AIAgent:
                 if _verify_hint:
                     _llm_result = str(_llm_result) + _verify_hint
                     eff_verify_hints += 1
+                _predict_hint = self._predict_miss_hint(str(result))
+                if _predict_hint:
+                    _llm_result = str(_llm_result) + _predict_hint
+                    eff_predict_hints += 1
                 self._remember_cross_fp(_fp)
 
                 tool_call_results.append({
@@ -7508,6 +7594,10 @@ class AIAgent:
                     if _verify_hint:
                         _llm_result = str(_llm_result) + _verify_hint
                         eff_verify_hints += 1
+                    _predict_hint = self._predict_miss_hint(str(result))
+                    if _predict_hint:
+                        _llm_result = str(_llm_result) + _predict_hint
+                        eff_predict_hints += 1
                     self._remember_cross_fp(_fp)
 
                     tool_call_results.append({

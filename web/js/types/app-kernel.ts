@@ -1216,7 +1216,11 @@ export interface AppKernel {
   wsHeartbeat: number | null;
   wsReconnectTimer: number | null;
   wsConnTimeout: number | null;
+  _wsConnecting: boolean;
+  _wsConnectingSince: number;
+  _wsLastMsgAt: number;
   connectWS: () => void;
+  ensureWSAlive: (reason?: string) => void;
   handleWSMessage: (msg: ServerMessage) => void;
   sendText: (text: string, attachments?: any[]) => void;
   sendAudioBase64: (b64: string, mimeType?: string, wakeCheck?: boolean) => void;
@@ -1582,6 +1586,7 @@ export interface AppKernel {
   /* ---------- 任务中心 ---------- */
   handleTaskEvent?: (event: TaskEvent) => void;
   taskBoardOnEvent?: (event: any) => void;
+  taskBoardRefresh?: () => void;
   dshCardOnEvent?: (event: TaskEvent) => void;
   addTaskTreeMsg: (data: TaskTreeData, opts?: any) => HTMLElement;
   maybeRenderTaskTree: (msg: any) => boolean;

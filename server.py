@@ -68,6 +68,7 @@ from rl_coordinator import get_coordinator, UnifiedMode, UnifiedState
 from rlhf_calibrator import RLHFLiteTrainer
 from world_model_trainer import WorldModelTrainer
 import codex_runner
+import task_registry  # 后台任务强引用登记（防 fire-and-forget 协程被 GC 静默回收）
 import platform_compat as pc  # 跨平台兼容层：目录/进程/子进程差异统一走它
 from harness_bridge import get_bridge, HarnessBridgeError
 from hot_reload import start_hot_reload
@@ -2594,7 +2595,7 @@ async def _launch_if_pending(task_id: str) -> None:
     """用户确认通过后，真正启动之前登记的 codex/opencode 执行器。"""
     runner = _pending_codex_runners.pop(task_id, None)
     if runner is not None:
-        asyncio.create_task(runner())
+        task_registry.spawn(runner(), name=f"codex-launch:{task_id}")
 
 
 def _drop_pending(task_id: str) -> None:
@@ -2640,7 +2641,7 @@ async def _recover_codex_tasks() -> int:
             if task is None:
                 continue
             tee = _TaskTeeWS(broadcast, task)
-            asyncio.create_task(codex_runner.invoke_tool_recover(tid, tee))
+            task_registry.spawn(codex_runner.invoke_tool_recover(tid, tee), name=f"codex-recover:{tid}")
             n += 1
         except Exception as e:
             logger.warning(f"[TaskCenter] codex 任务恢复失败: {e}")
@@ -4837,6 +4838,7 @@ def _history_for_client(history):
         if not isinstance(h, dict):
             continue
         item = dict(h)
+        item.pop("_live", None)  # 进行中占位标记：纯内部状态，不下发前端
         user, atts = _split_attach_block(h.get("user") or "")
         item["user"] = user
         if atts:
@@ -5396,6 +5398,10 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
+# 单连接 WebSocket 发送超时：广播是串行 await 逐个投递，一条半开死连接
+# 不能拖死整条链（机制见 safe_send_json 的注释）。
+_WS_SEND_TIMEOUT = 5.0
+
 # 最近一次活动的前端连接（ws/state）：定时任务等无人值守组件需要
 # 「把汇报投递给用户当前所在的连接」，用这个引用兜底。
 _last_chat_conn: dict = {"ws": None, "state": None}
@@ -5428,8 +5434,22 @@ async def safe_send_json(ws: WebSocket, data: dict) -> bool:
             return False  # 后台续跑/无客户端在场：不发送，避免 AttributeError 刷屏
         if ws.client_state != WebSocketState.CONNECTED:
             return False  # 连接已断开（刷新/关页/断网/热重载）：正常状态，静默跳过
-        await ws.send_json(data)
+        # 单连接发送超时：手机切后台/断网后连接变半开（服务端侧 client_state 仍报
+        # CONNECTED，TCP 早已被中间设备回收），写满发送缓冲后 send_json 会一直挂住。
+        # 而广播是串行 await 逐个连接投递 —— 一条死连接足以把后面所有连接全卡住，
+        # 表现就是「任务大屏/聊天框全不更新，只能刷新」。超时即判死、踢出 active，
+        # 广播继续往下走（前端有自愈重连，重连后会补一份任务快照）。
+        await asyncio.wait_for(ws.send_json(data), timeout=_WS_SEND_TIMEOUT)
         return True
+    except asyncio.TimeoutError:
+        logger.warning("[WS] 发送超时 %.1fs，判死连接并踢出广播: msg_type=%s",
+                       _WS_SEND_TIMEOUT, data.get("type"))
+        manager.disconnect(ws)
+        try:
+            await asyncio.wait_for(ws.close(), timeout=1.0)
+        except Exception:
+            pass
+        return False
     except (RuntimeError, Exception) as e:
         logger.warning("[WS] 发送异常: %s, msg_type=%s", type(e).__name__, data.get("type"))
         return False
@@ -6014,7 +6034,7 @@ async def _deliver_sub_agent_report(worker, message: str) -> None:
             ok = await _kickoff_response(ws, combined, history, state, proactive=True,
                                          external_trigger=True, msg_source="auto")
             if not ok:
-                asyncio.create_task(_retry_deliver_report(ws, state, history, combined))
+                task_registry.spawn(_retry_deliver_report(ws, state, history, combined), name="report-retry")
         _report_timers[ws] = asyncio.ensure_future(_flush())
 
 
@@ -6104,7 +6124,7 @@ async def _deliver_media_worker_report(worker, message: str) -> None:
                                      external_trigger=True, msg_source="auto")
         if not ok:
             # 主智能体正在回复/冷却中 → 稍后补投，汇报不丢失
-            asyncio.create_task(_retry_deliver_report(ws, state, history, text))
+            task_registry.spawn(_retry_deliver_report(ws, state, history, text), name="report-retry")
     except Exception as e:
         logger.warning(f"[MediaWorker] 汇报投递失败: {e}")
 
@@ -6244,6 +6264,12 @@ def _append_history_round(history: list, user_text: str, full_text: str,
             if old and (text.startswith(old) or len(old) <= len(text)):
                 history[-1] = entry
                 return
+    # 轮开始写入的进行中占位（_kickoff_response）：原地填充成正式轮。
+    # 不填的话同一句用户消息会以「占位 + 正式」两条留在历史里。
+    if history and history[-1].get("_live") and \
+            str(history[-1].get("user") or "") == str(entry["user"] or ""):
+        history[-1] = entry
+        return
     history.append(entry)
     # 防止长时间会话 history 无限增长导致内存泄漏（LLM 只用最后 10 条）
     if len(history) > 200:
@@ -6716,7 +6742,7 @@ async def handle_user_message_stream(ws: WebSocket, user_text: str, history: lis
                             task_desc = str(r.get("task") or "").strip()
                             tcfg = (codex_runner.AGENT_CFG.get("tools") or {}).get(tool)
                             if tcfg and task_desc:
-                                asyncio.create_task(_run_codex_tool_task(ws, tool, tcfg, task_desc))
+                                task_registry.spawn(_run_codex_tool_task(ws, tool, tcfg, task_desc), name=f"codex-tool:{tool}")
                                 await safe_send_json(ws, {"type": "codex_msg", "kind": "bg_started",
                                                           "text": f"🧭 已提请 {agent_name} 确认任务（任务中心点「确认执行」后才会真正执行）"})
                             else:
@@ -6845,7 +6871,7 @@ async def handle_user_message_stream(ws: WebSocket, user_text: str, history: lis
     })
     # 语音播放独立化：audio_end 交给后台任务等所有音频发完再补发，
     # 这里立刻收尾本轮（历史/状态），不再等语音全部播放完。
-    asyncio.create_task(_tts_finalize())
+    task_registry.spawn(_tts_finalize(), name="tts-finalize")
     state.last_response_done = time.time()
     # 短期记忆：用户直接输入与 AI 主动说话均记录（主动说话以空 user 标记，
     # 渲染层自动跳过空 user 轮次 → LLM 只看到「AI 说了一段话」）
@@ -6946,6 +6972,13 @@ async def _kickoff_response(ws: WebSocket, text: str, history: list, state: WSSt
     if proactive:
         state._last_proactive_speak = time.time()  # 记录全局主动说话时间
     sid = state.new_session()
+    # 轮开始就把用户这句话写进短期记忆（占位轮，ai 留空，轮末由
+    # _append_history_round 原地填充）。镜像原来只在轮末才 append，于是
+    # 「发完话、AI 还没回完就刷新」时前端拿服务端 history 重建对话栏，
+    # 这句话凭空消失（再刷新又出现——那时已收尾）。
+    _rec = True if record_history is None else record_history
+    if _rec and not proactive and str(text or "").strip():
+        history.append({"user": text, "ai": "", "_live": True})
     state.active_task = asyncio.create_task(
         handle_user_message_stream(
             _BROADCAST_WS, text, history, sid, state,
@@ -6955,7 +6988,7 @@ async def _kickoff_response(ws: WebSocket, text: str, history: list, state: WSSt
             # 主动说话也记录短期记忆（历史）：AI 主动说的话必须是后续对话的上下文，
             # 否则用户插话/搭话时 AI 对自己刚说过的话毫无印象。
             # 纯环境噪音路径（环境快照等）由调用点显式传 record_history=False 排除。
-            record_history=True if record_history is None else record_history,
+            record_history=_rec,
             msg_source=msg_source,
             proactive=proactive,
         )
@@ -7295,7 +7328,7 @@ async def websocket_endpoint(ws: WebSocket):
                     if (cp and not cp.get("paused")
                             and ckpt_is_fresh(cp)
                             and state.user_id not in _resume_inflight):
-                        asyncio.create_task(_kickoff_resume(ws, state, cp))
+                        task_registry.spawn(_kickoff_resume(ws, state, cp), name="turn-resume")
                 except Exception as e:
                     logger.warning(f"[Resume] 重连恢复触发失败: {e}")
                 continue
@@ -7457,7 +7490,7 @@ async def websocket_endpoint(ws: WebSocket):
 
             # === RL 统一调度（统摄所有 Agent 派发） ===
             if mtype == "rl_decision":
-                asyncio.create_task(_handle_rl_decision(ws, msg.get("data", {}), state, history))
+                task_registry.spawn(_handle_rl_decision(ws, msg.get("data", {}), state, history), name="rl-decision")
                 continue
 
             # === RL 离线模块反馈 / 训练（真实调用点） ===
@@ -7556,15 +7589,15 @@ async def websocket_endpoint(ws: WebSocket):
             # === 媒体子智能体回报（前端播放事件 → 闭环看护 worker） ===
             if mtype == "music_end":
                 # <audio> 单曲/歌单最后一首播完
-                asyncio.create_task(_handle_music_end(ws, msg))
+                task_registry.spawn(_handle_music_end(ws, msg), name="music-end")
                 continue
 
             if mtype == "music_stop":
-                asyncio.create_task(_handle_music_stop(ws, msg))
+                task_registry.spawn(_handle_music_stop(ws, msg), name="music-stop")
                 continue
 
             if mtype == "video_stop":
-                asyncio.create_task(_handle_video_stop(ws, msg))
+                task_registry.spawn(_handle_video_stop(ws, msg), name="video-stop")
                 continue
 
             # === 对话打断（停止/按住说话/VAD 打断统一确认：取消任务并回执，

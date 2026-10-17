@@ -230,9 +230,16 @@ def test_perm_key_shell按危险模式分桶():
     assert k1 != k2  # 不同危险模式 → 不同桶，精确放行
 
 
-def test_perm_key_overwrite参数单独分桶():
-    assert tool_gate.perm_key("code_create_file", {"path": "a.py", "overwrite": True}) == \
-        "overwrite:code_create_file"
+def test_perm_key_overwrite按目标文件分桶():
+    """覆盖类永久键必须带动作签名：同工具不同目标的覆盖互不牵连。
+
+    旧实现键为 `overwrite:code_create_file`（无签名）——用户对 a.py 点过『总是允许』，
+    覆盖 b.py 也不再弹卡，授权粒度被从「这一次」放大成「这一整类」。现改为带签名。
+    """
+    k1 = tool_gate.perm_key("code_create_file", {"path": "a.py", "overwrite": True})
+    k2 = tool_gate.perm_key("code_create_file", {"path": "b.py", "overwrite": True})
+    assert k1.startswith("overwrite:code_create_file:")
+    assert k1 != k2  # 不同目标文件 → 不同桶，精确放行
 
 
 def test_perm_key_普通工具无桶():

@@ -24,7 +24,9 @@ PROTO = (ROOT / "web/js/types/ws-protocol.ts").read_text(encoding="utf-8")
 def test_文本完成事件先于音频收尾():
     """顺序即语义：先发「文本完成」，audio_end 交给后台等音频发完。"""
     i = SRV.index('"type": "turn_text_done"')
-    j = SRV.index("asyncio.create_task(_tts_finalize())", i)
+    # 只钉「_tts_finalize 被调度」这件事，不钉调度器是 create_task 还是
+    # task_registry.spawn（后者带强引用登记，是防 GC 的整改，语义不变）。
+    j = SRV.index("_tts_finalize()", i)
     assert i < j
 
 

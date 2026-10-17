@@ -725,6 +725,17 @@ class Harness:
             arguments = _sb.prepare_args(actor, tool_name, arguments)
         except _sb.SandboxError as e:
             return f"沙箱拒绝：{e}", kind
+        # 自循环闸门：同一轮里同一个（工具+参数）重复到第 3 次直接拒绝，
+        # 拒绝理由里写明该换哪个维度（见 harness/loop_guard.py）
+        try:
+            from harness import loop_guard as _lg
+
+            _lg_deny = _lg.check(tool_name, arguments)
+            if _lg_deny:
+                self.record("warn", f"自循环闸门拒绝 {tool_name}")
+                return _lg_deny, kind
+        except Exception:
+            pass
         # 轮级文件快照：执行前存下原内容，本轮可以整轮退回（capture 内部绝不抛异常）
         try:
             from harness import turn_snapshot as _snap
@@ -734,11 +745,20 @@ class Harness:
             pass
         try:
             if kind == "skill":
-                return await self.skills.execute_tool(owner_name, tool_name, arguments)
-            return await self.plugins.execute_tool(owner_name, tool_name, arguments)
+                out = await self.skills.execute_tool(owner_name, tool_name, arguments)
+            else:
+                out = await self.plugins.execute_tool(owner_name, tool_name, arguments)
         except Exception as e:
             self.record("error", f"harness 工具 {tool_name} 执行异常: {e}")
             return f"harness 工具 {tool_name} 执行异常: {e}", kind
+        # 写工具落盘 → 重复计数归零（改完代码重跑同一条命令不该被拦）
+        try:
+            from harness import loop_guard as _lg
+
+            _lg.after(tool_name)
+        except Exception:
+            pass
+        return out
 
     # ---------- 健康状态 ----------
 

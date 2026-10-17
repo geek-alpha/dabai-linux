@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -45,13 +46,24 @@ def _declared_packages(mod) -> set[str]:
     return {_norm(pkg) for _, pkg, *_ in rows}
 
 
+_SPEC = re.compile(r"[<>=!~\[]")  # 版本 specifier / extras 的起点
+
+
 def _req_lines() -> list[str]:
-    """requirements-core.txt 的非注释行（去掉行内注释与首尾空白）。"""
+    """requirements-core.txt 的非注释行 → 仅包名。
+
+    剥离行内注释、环境标记（; sys_platform...）与版本 specifier（==1.2.3 / [extra]）：
+    清单已按 venv 实测锁定版本，这里比对的是包名，不是版本号。
+    """
     out = []
     for raw in REQS.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
-        if line:
-            out.append(line)
+        if not line:
+            continue
+        name = line.split(";", 1)[0].strip()
+        name = _SPEC.split(name, 1)[0].strip()
+        if name:
+            out.append(name)
     return out
 
 

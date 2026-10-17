@@ -20,6 +20,8 @@ logger = logging.getLogger("image_gen")
 
 import requests
 
+import task_registry  # 后台任务强引用登记（防 fire-and-forget 协程被 GC 静默回收）
+
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 OUT_DIR = BASE_DIR / "web" / "generated"
 SETTINGS = BASE_DIR / "settings.json"
@@ -119,13 +121,12 @@ def _register_task(link: str, prompt: str) -> None:
         from task_orchestrator import get_orchestrator
         orch = get_orchestrator()
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
-            loop = None
-        if loop is not None:
-            loop.create_task(_create_and_finish(orch, link, prompt))
-        else:
             asyncio.run(_create_and_finish(orch, link, prompt))
+        else:
+            # 登记强引用：裸 create_task 的返回值无人持有，可能被 GC 掉导致任务不执行
+            task_registry.spawn(_create_and_finish(orch, link, prompt), name="image-task")
     except Exception as e:
         logger.warning("登记画图任务失败（不影响图片本身）: %s", e)
 

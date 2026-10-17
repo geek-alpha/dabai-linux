@@ -98,27 +98,46 @@ def _proc_start_linux() -> tuple:
         return None, None
 
 
-def _proc_start_windows() -> tuple:
-    """Windows 兜底（原实现保留）。"""
+def _python_procs_windows() -> list:
+    """Windows 上运行中的 python 进程 [(pid, 启动时间戳, 命令行)]。
+
+    为什么要带命令行：光按进程名分不出哪个是 server（本机同时跑着测试、子智能体、
+    工具脚本的 python）。旧实现取「第一个 python.exe」当服务进程，一旦别的 python
+    排在前面，判定就认错进程。
+    """
+    from datetime import datetime
+
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" | "
+          "ForEach-Object { \"$($_.ProcessId)|$($_.CreationDate.ToString('o'))|$($_.CommandLine)\" }")
     try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-             "ForEach-Object { \"$($_.ProcessId)|$($_.CreationDate.ToString('o'))\" }"],
-            capture_output=True, text=True, timeout=30)
-        for line in (out.stdout or "").splitlines():
-            line = line.strip()
-            if "|" not in line:
-                continue
-            pid, ts = line.split("|", 1)
-            try:
-                from datetime import datetime
-                dt = datetime.fromisoformat(ts.strip())
-                return int(pid), dt.timestamp()
-            except Exception:
-                continue
+        # errors=replace：PowerShell 经管道输出的编码跟 locale 不一定一致，宁可出乱码
+        # 也不能让 reader 线程抛 UnicodeDecodeError（实测会把整个体检吞成空串）。
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, errors="replace", timeout=30)
     except Exception:
-        pass
+        return []
+    procs = []
+    for line in (out.stdout or "").splitlines():
+        parts = line.strip().split("|", 2)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+            started = datetime.fromisoformat(parts[1].strip()).timestamp()
+        except Exception:
+            continue
+        procs.append((pid, started, parts[2].strip() if len(parts) > 2 else ""))
+    return procs
+
+
+def _proc_start_windows() -> tuple:
+    """Windows 兜底：优先认命令行里带 server.py 的进程，其次才退回第一个 python.exe。"""
+    procs = _python_procs_windows()
+    for pid, started, cmd in procs:
+        if "server.py" in cmd:
+            return pid, started
+    if procs:
+        return procs[0][0], procs[0][1]
     return None, None
 
 
@@ -150,7 +169,17 @@ def _loaded_state() -> dict:
 
 
 def _restart_check_report() -> str:
-    """跑一次重启体检（tools/restart_server.sh --check），返回输出末尾。
+    """跑一次重启体检：Linux 交给 tools/restart_server.sh --check，Windows 走原生体检。
+
+    为什么必须分派：Windows 上根本没有 systemd，`bash` 还可能是 WSL 启动器。
+    """
+    if sys.platform.startswith("linux"):
+        return _restart_check_linux()
+    return _restart_check_windows()
+
+
+def _restart_check_linux() -> str:
+    """Linux：跑一次重启体检（tools/restart_server.sh --check），返回输出末尾。
 
     为什么由本工具来跑：reload_check 只知道「有改动没生效」，不知道「为什么
     没生效」——单元状态、端口、守护日志都在重启脚本的体检里。发现问题的工具
@@ -161,17 +190,76 @@ def _restart_check_report() -> str:
     """
     script = BASE / "tools" / "restart_server.sh"
     if not script.is_file():
-        return ""
+        # 返回说明而不是空串：空串会被上层当成「没跑过」，把失败伪装成提示
+        return "体检脚本不存在：%s（Linux 下的重启体检靠它）" % script
     env = dict(os.environ)
     env["DABAI_NO_RECHECK"] = "1"
     env["DABAI_REPORT"] = str(BASE / "data" / "restart_check_report.txt")
     try:
         out = subprocess.run(["bash", str(script), "--check"],
-                             capture_output=True, text=True, timeout=60, env=env)
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=60, env=env)
     except Exception as e:
         return "体检脚本执行失败: %s" % e
     text = ((out.stdout or "") + (out.stderr or "")).strip()
     return text[-2000:] if len(text) > 2000 else text
+
+
+def _windows_port_lines(server_pids: list) -> list:
+    """server 进程正在监听的 TCP 端口（netstat -ano 按 PID 匹配，不猜端口号）。"""
+    try:
+        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
+                             errors="replace", timeout=30)
+    except Exception:
+        return ["  监听端口: 查不到（netstat 不可用）"]
+    pids = {str(p) for p in server_pids}
+    found = set()
+    for line in (out.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        if "LISTEN" not in parts[3].upper() or parts[4] not in pids:
+            continue
+        found.add(parts[1])
+    if not found:
+        return ["  监听端口: 没有属于这些 PID 的 TCP 监听（服务没接住请求）"]
+    return ["  监听端口: %s" % ", ".join(sorted(found))]
+
+
+def _restart_check_windows() -> str:
+    """Windows 版重启体检：没有 systemd，改看「哪些进程在跑、谁在听端口、怎么重启」。
+
+    为什么不复用 tools/restart_server.sh：本机的 bash 是 WSL 启动器
+    （C:\\Windows\\System32\\bash.exe），而 WSL 里没有 /bin/bash，脚本一行都跑不到；
+    即便能跑，它整篇依赖 systemctl/ss/journalctl，读不出 Windows 的托管信息。
+
+    实测 2026-10-08：这条 Linux 路径在本机返回空串、解码异常被吞在 reader 线程里，
+    于是 --diag 反倒提示「加 --diag 再跑一次」——体检工具必须先能产出内容。
+    """
+    lines = ["Windows 体检（无 systemd，逐项读真实进程与端口）"]
+    procs = [(p, t, c) for p, t, c in _python_procs_windows() if "server.py" in c]
+    if procs:
+        for pid, started, _cmd in procs:
+            lines.append("  server 进程 PID %d，起于 %s"
+                         % (pid, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started))))
+    else:
+        lines.append("  未发现运行中的 server.py 进程 —— 服务没起来，改动自然不会生效")
+    lines += _windows_port_lines([p for p, _t, _c in procs])
+    if len(procs) > 1:
+        lines.append("  [!] %d 个 server.py 进程并存，端口只可能被其中一个占住" % len(procs))
+    lines.append("  托管方式: 无 systemd（Windows 原生）；热重载自动重启 core_autorestart=%s"
+                 % ("true" if _autorestart_enabled() else "false"))
+    lines.append("  重启办法: venv\\Scripts\\python.exe deploy\\windows\\launch.py"
+                 "（或在 settings.json 置 harness.core_autorestart=true 让热重载自替换）")
+    text = "\n".join(lines)
+    try:
+        rep = BASE / "data" / "restart_check_report.txt"
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        with open(rep, "w", encoding="utf-8") as f:
+            f.write("操作时间: %s\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+    except Exception:
+        pass
+    return text
 
 
 def main(as_json=False, quiet=False, diag=False):

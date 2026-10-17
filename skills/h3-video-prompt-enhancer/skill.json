@@ -1,0 +1,13 @@
+{
+  "name": "h3-video-prompt-enhancer",
+  "title": "MiniMax H3 视频提示词增强",
+  "version": "1.0.0",
+  "description": "把粗糙想法+参考素材写成 MiniMax H3 生成提示词：Ref2VA 6 段式 / Base MultiShot 时间轴多镜头；先做电影化增强再套格式。",
+  "author": "benjiyaya",
+  "enabled": true,
+  "disclosure": "on_demand",
+  "prompt": "【技能 MiniMax H3 提示词增强】写 MiniMax H3（ComfyUI 视频生成）提示词时用。\n- 先判模式：有参考素材（角色设定图/风格图/参考视频/音色）→ Ref2VA，输出 6 段式（subject_definitions / summary / retention_analysis / detailed_description 350-500 词 / overall_soundscape / non_diegetic_music）；纯文本想法或帧锚图 → Base MultiShot（T2VA/I2VA/FL2VA/L2VA），输出 instruction 行 + integrated_multimodal_description 时间轴 + overall_soundscape + non_diegetic_music。\n- 关键约束：一镜一个主行动；每镜必须写机位运动（类型+幅度+速度）；[Shot 1] 无时间戳、后续 At MM:SS.mmm 严格递增；输出只含规定字段（无前言、无代码围栏、无解释）；台词原样保留在 <d>[语言] 原文</d>；画面内文字用英文双引号原样；角色听得见的音乐（收音机/音箱/现场）写进镜头描述，背景配乐放 non_diegetic_music，同一段音乐不得两边都写。\n- 时长 4-15s，镜头预算 4-6s→1-2 镜、7-10s→2-3 镜、11-15s→3-5 镜；画幅 16:9/9:16/1:1/4:3/21:9，默认 16:9。\n- 完整规范见本技能 SKILL.md；格式细节 references/ref2va-format.md、references/base-multishot-format.md；质量标杆与高级长提示词范例 references/creative-showcase.md。\n- 只用于 H3；Sora/Runway/Kling 等模型输出格式不同，不套用。",
+  "tools": [],
+  "_pulled_from": "benjiyaya/Minimax-H3-Prompt-AgentSkill",
+  "_pulled_path": "."
+}

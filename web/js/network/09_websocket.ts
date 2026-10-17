@@ -202,6 +202,7 @@ export default (function init(App: AppKernel) {
     // 防止并发重连（超时回调和 onclose 各排一个 connectWS，双 timer 竞态）
     if (App._wsConnecting) return;
     App._wsConnecting = true;
+    App._wsConnectingSince = Date.now();
     // 先关旧连接：不关的话旧 ws 的 onmessage 仍会触发，
     // 服务端 manager.active 里旧连接也未移除，广播时新旧各收一份 → 文字/语音/工具全部重复
     if (App.ws) {
@@ -257,12 +258,18 @@ export default (function init(App: AppKernel) {
       clearTimeout(App.wsConnTimeout);
       App.wsConnTimeout = null;
       App._wsConnecting = false;
+      App._wsConnectingSince = 0;
+      App._wsLastMsgAt = Date.now();
       App.statusBadge.textContent = '已连接';
       App.setState(App.State.IDLE);
       // 只在首次连接提示；热重载/重启后的自动重连不刷屏
       if (!wsEverConnected) {
         wsEverConnected = true;
         App.addSystemMsg('已连接到 AI');
+      } else if (App.taskBoardRefresh) {
+        // 断线重连：断线期间的任务事件全丢了，补一轮快照。
+        // 不补的话任务大屏停在旧进度，要等下一个 15s 兜底轮询才追平。
+        App.taskBoardRefresh();
       }
       // 发送用户标识以恢复历史（支持 ?uid= 显式指定，见 core/uid.ts）
       const uid = resolveUserId();
@@ -292,6 +299,15 @@ export default (function init(App: AppKernel) {
       // 启动 WebSocket 心跳（每25秒发一次 ping，防止 NAT/代理超时断连）
       App.wsHeartbeat = setInterval(() => {
         if (App.ws && App.ws.readyState === WebSocket.OPEN) {
+          // 半开连接看门狗：手机切后台/换网后 TCP 常被中间设备回收，
+          // 浏览器 readyState 仍是 OPEN、send 也不抛错，但服务端 pong 再也回不来
+          // —— 只靠 send 异常判不出来，页面就永远停在断线前的状态，只能手动刷新。
+          // 心跳 25s 一轮，两个周期没有下行即可断定已死（服务端收 ping 必回 pong）。
+          if (App._wsLastMsgAt && Date.now() - App._wsLastMsgAt > 60000) {
+            console.warn('[WS] 60s 无任何服务端下行，判定连接已死，强制重连');
+            App.ensureWSAlive('心跳超时');
+            return;
+          }
           // 尝试发送心跳，如果失败则触发重连
           try {
             App.ws.send(JSON.stringify({
@@ -329,6 +345,8 @@ export default (function init(App: AppKernel) {
       App.startRLHeartbeat();
     };
     App.ws.onmessage = e => {
+      // 任何下行（含 pong）都是连接活着的证据 —— 半开看门狗据此判死连接
+      App._wsLastMsgAt = Date.now();
       let msg: ServerMessage;
       try {
         msg = JSON.parse(e.data) as ServerMessage;
@@ -361,6 +379,51 @@ export default (function init(App: AppKernel) {
       App.wsReconnectTimer = setTimeout(App.connectWS, 2000);
     };
   };
+
+  /** 连接自愈：回前台 / bfcache 恢复 / 网络恢复时调用。
+   *
+   *  手机切后台久了，浏览器会冻结 JS 定时器，并让 ws 变成半开（TCP 被中间设备
+   *  回收，readyState 仍为 OPEN）：onclose 不触发、心跳 send 也不报错，页面从此
+   *  收不到任何下行（聊天框不回话、任务大屏不更新），只能手动刷新页面。
+   *  这里按三个信号自愈：重连闸门卡死 / 连接非 OPEN / 超过一个心跳周期没有下行。 */
+  App.ensureWSAlive = function ensureWSAlive(reason?: string) {
+    const why = reason || '回前台';
+    // 重连途中被后台冻结：_wsConnecting 会永远停在 true，
+    // 之后所有 connectWS 都被闸门吞掉 —— 刷新页面才复位，正是「必须手动刷新」的元凶之一
+    if (App._wsConnecting) {
+      const stuck = !App.ws || App.ws.readyState === WebSocket.CONNECTING;
+      const tooLong = App._wsConnectingSince > 0 && Date.now() - App._wsConnectingSince > 8000;
+      if (!(stuck && tooLong)) return;
+      console.warn(`[WS] ${why}：重连闸门卡死 ${Math.round((Date.now() - App._wsConnectingSince) / 1000)}s，强制复位`);
+      App._wsConnecting = false;
+    }
+    if (!App.ws || App.ws.readyState !== WebSocket.OPEN) {
+      console.log(`[WS] ${why}：连接非 OPEN，立即重连`);
+      App.connectWS();
+      return;
+    }
+    // OPEN 但长时间没有下行：半开死连接，只能重连（服务端 pong 是唯一的活体证据）
+    const silent = App._wsLastMsgAt ? Date.now() - App._wsLastMsgAt : 0;
+    if (silent > 30000) {
+      console.warn(`[WS] ${why}：${Math.round(silent / 1000)}s 无下行，判定半开死连接，重连`);
+      App.connectWS();
+      return;
+    }
+    // 连接看着还活着，但可能错过了断线期间的任务事件 —— 补一轮任务快照
+    if (App.taskBoardRefresh) App.taskBoardRefresh();
+  };
+
+  // 三个自愈入口：后台期间 setInterval / setTimeout 全被冻结，重连定时器本身不可靠，
+  // 回前台必须主动过一遍自愈，不能等心跳自然醒。
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') App.ensureWSAlive('回前台');
+  });
+  window.addEventListener('pageshow', (e: PageTransitionEvent) => {
+    // iOS 从 bfcache 恢复：页面是旧的，ws 多半已经死了
+    if (e.persisted) App.ensureWSAlive('bfcache 恢复');
+  });
+  window.addEventListener('online', () => App.ensureWSAlive('网络恢复'));
+
   App.handleWSMessage = function handleWSMessage(msg) {
     switch (msg.type) {
       case 'server_restart':

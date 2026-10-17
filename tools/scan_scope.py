@@ -29,6 +29,11 @@ COMMON_DIRS = frozenset({
     ".godot",
     # 整体拷进来的外部工程，不是大白的代码
     "godot-dabai", "mmd_tools_new",
+    # projects/ 下是独立的外部固件工程（ESP32 等，含 managed_components 与 build 产物，
+    # 实测 2.4GB）。它不是大白的代码：混进依赖扫描会把 vendored 的 qrcode/pexpect 当成
+    # 大白的依赖（--export 里 qrcode 被判成本地模块而漏报、pexpect 混进噪音报告），
+    # 代码搜索也会被海量固件源码淹没。
+    "projects",
 })
 
 # 命名变体：vendor / vendor_ots / third_party_x 都算噪音。

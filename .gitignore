@@ -291,3 +291,26 @@ skills/lark/.device_code
 # 拓竹切片工作目录与切片器输出（本机 3D 打印中间产物，单个 gcode 可到 68MB）
 /temp/
 /result.json
+
+# ── 未跟踪也未忽略的大体积目录（2026-10-07 补）────────────────────────
+# 判据：`git check-ignore` 对这三个都返回「未忽略」，而它们同时又是未跟踪状态 ——
+# 于是长期挂在 `git status` 的未跟踪列表里，一次 `git add -A` 就会把数百 MB
+# 二进制写进提交历史，且事后极难彻底清除。
+#   projects/        独立的 ESP32 固件工程（含 managed_components），约 2.4GB
+#   %WS%/            某次环境变量没展开落成的目录名，纯垃圾
+#   .tmp_opi_dist/   OpenPI 分发产物，可重建
+# 若 projects/ 确实需要入仓，删掉下面这一行即可（它只是「默认不提交」，不删文件）。
+/projects/
+/%WS%/
+/.tmp_*
+# ── 运行残留（2026-10-10 补）──────────────────────────────────────────
+# 判据同上一段：`git check-ignore` 说「未忽略」，内容却是可重建的探针与分发产物。
+# 后果也一样——一次 `git add -A` 就会把它们写进发行版。
+#   /tmp/               临时探针 + py-spy 分发（4.8MB，本机调试工具）
+#   /tmp_*.py           根目录一次性脚本，与上面的 /_tmp_* 是同一类
+#   /outputs/           运行产物，含 outputs/_scratch 里的干跑探针
+#   /dabai-code-review/ 生成的 HTML 审查报告
+/tmp/
+/tmp_*.py
+/outputs/
+/dabai-code-review/
