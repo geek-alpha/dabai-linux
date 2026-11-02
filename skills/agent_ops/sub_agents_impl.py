@@ -19,6 +19,24 @@ def _err(msg: str) -> str:
     return json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
 
 
+def _detect_horizon(args: dict, task: str) -> str:
+    """任务绑定的长期项目：显式参数优先，其次从任务文本里认领。
+
+    为什么要自动认领：门禁不能依赖模型每次都记得传参——它忘传两次，门禁就等于不存在。
+    多个 id 同时命中取最长（比如 dsh-crew 与 dsh），避免前缀撞车认错项目。
+    """
+    pid = str(args.get("horizon") or "").strip()
+    if pid:
+        return pid
+    try:
+        from tools.long_horizon import strengths_map
+        ids = list(strengths_map())
+    except Exception:
+        return ""
+    hits = [i for i in ids if i and i in task]
+    return max(hits, key=len) if hits else ""
+
+
 def sub_agent_spawn(args: dict) -> str:
     task = str(args.get("task") or "").strip()
     if not task:
@@ -26,6 +44,8 @@ def sub_agent_spawn(args: dict) -> str:
     title = str(args.get("title") or "").strip()[:60]
     note = str(args.get("note") or "").strip()[:200]
     profile = str(args.get("profile") or "").strip()
+    horizon = _detect_horizon(args, task)
+    readonly = bool(args.get("readonly") or args.get("read_only"))
     who = ""
     if profile:
         try:
@@ -43,15 +63,21 @@ def sub_agent_spawn(args: dict) -> str:
         "title": title or task[:40],
         "note": note,
         "profile": profile,
+        "horizon": horizon,
+        "mandate_readonly": readonly,
         "message": f"已下发子智能体{who}：「{title or task[:40]}」。子智能体在后台自主执行，"
-                   "做完会自动向你汇报；可用 sub_agents_list 随时查看有哪些子进程在干活。",
+                   "做完会自动向你汇报；可用 sub_agents_list 随时查看有哪些子进程在干活。"
+        + (f"（绑定长期项目 {horizon}，只读模式）" if readonly and horizon else ""),
     }, ensure_ascii=False)
 
 
 def _fmt_worker(w: dict) -> str:
     prof = w.get("profile") or ""
+    rp = w.get("report") or {}
+    stage = rp.get("stage") or ""
     return (f"- [{w['status_label']}] 任务「{w['title']}」[{w['id']}]"
-            + (f"｜档案 {prof}" if prof else ""))
+            + (f"｜档案 {prof}" if prof else "")
+            + (f"｜{stage}：{rp.get('summary', '')[:80]}" if stage else ""))
 
 
 def sub_agents_list(args: dict) -> str:
@@ -98,6 +124,11 @@ def sub_agent_status(args: dict) -> str:
              f"任务：{s['task'][:200]}"]
     if s.get("profile"):
         lines.insert(1, f"档案：{s['profile']}（决定它的提示词/技能/工具/模型）")
+    rp = s.get("report") or {}
+    if rp.get("stage"):
+        lines.append(f"交付报告：{rp['stage']}｜{rp.get('summary', '')[:200]}")
+        if rp.get("detail"):
+            lines.append(f"  依据：{rp['detail'][:300]}")
     logs = s.get("logs") or []
     if logs:
         lines.append("进度：")

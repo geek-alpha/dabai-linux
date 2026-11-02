@@ -46,6 +46,7 @@ import attach_text
 import auth_core
 import email_verify
 import music_lib
+import music_device
 import peer_mesh
 import peer_ledger
 import peer_social
@@ -316,6 +317,9 @@ app.include_router(peer_social.router)
 # 资源账：把自己的 token 消耗记成 append-only 哈希链，同伴可拉取复核。
 # 也是「余额见底就接不了活」那个闸门的账本。
 app.include_router(peer_ledger.router)
+# 小智 ESP32 音乐固件的兼容接口（设备契约：/api/music/xz/song 返回 audio_url/lyric_url）。
+# 设备只认 200/206、只解 MP3、大概率无 CA 证书包——这些约束都收在 music_device 里。
+app.include_router(music_device.router)
 
 # 静态资源缓存分级（首屏/刷新性能关键）。
 # 之前对 /static 一律 no-store：模型 24MB、vendor 库、87 个 .ts 模块每次刷新全量重下
@@ -1892,17 +1896,23 @@ async def setup_qr(request: Request):
     （192.168.31.x → 192.168.x.x）二维码就指向一个不存在的地址，而这张图在手机上
     看不出错，只会表现为「扫了打不开」——极难排查。实时生成永远对。
 
-    为什么指向 HTTP 回源端口而非 HTTPS 主站：扫码的设备还没装 CA，扫 HTTPS 地址
-    第一眼就是「不安全」红页，用户得手动点「高级 → 继续访问」才进得来（装证书的
-    入口反而要用户先跳过证书警告，这是死循环）。HTTP 引导页无警告，装完 CA 页内
-    按钮再跳 HTTPS，形成单向流程。
+    端口也取自本次请求（request.url.port），不再写死：本机实际只监听 8008
+    （start-dabai.cmd 里 DABAI_PORT=8008），老写法指向 8001，扫码必然打不开。
+    协议跟随请求：HTTPS 单栈时给 http 地址是连不上的。
+
+    uid 透传：局域网下每台设备的 localStorage 各自生成一个 u_* 身份桶，
+    电脑和手机是两条互不相干的会话流（前端 uid.ts 的注释说明了这一点）。
+    二维码带上 uid，手机就落进同一个身份桶，看到的就是同一条会话。
     """
     import io
     import qrcode
 
-    # 8001 = http_only 模式下的回源端口（见本文件 __main__ 里 _serve_port 的定义）
     host = request.url.hostname or "127.0.0.1"
-    target = f"http://{host}:8001/setup"
+    port = request.url.port or (443 if request.url.scheme == "https" else 80)
+    uid = (request.query_params.get("uid") or "").strip()
+    target = f"{request.url.scheme}://{host}:{port}/setup"
+    if uid:
+        target += f"?uid={uid}"
 
     q = qrcode.QRCode(box_size=8, border=2,
                       error_correction=qrcode.constants.ERROR_CORRECT_M)
@@ -1969,6 +1979,40 @@ async def anim_library_console():
     resp = FileResponse(str(WEB_DIR / "anim" / "index.html"))
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return resp
+
+
+# ---------- 网页壁纸：把网页挂到桌面壁纸层（WorkerW），GPU 直接合成，不走截屏 ----------
+@app.get("/api/wallpaper/status")
+async def wallpaper_status():
+    from wallpaper_service import service
+    return service.status()
+
+
+@app.post("/api/wallpaper/start")
+async def wallpaper_start(request: Request):
+    """body: {url?: 网页地址, cover?: 铺满(默认) / false=完整显示留边, scale?: 内容缩放}"""
+    from wallpaper_service import service
+    try:
+        body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    except Exception:
+        body = {}
+    url = str(body.get("url") or "").strip() or f"http://127.0.0.1:{SERVER_PORT}/"
+    scale = body.get("scale")
+    try:
+        return await asyncio.to_thread(service.start, url, bool(body.get("cover", True)),
+                                       float(scale) if scale else None)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/wallpaper/stop")
+async def wallpaper_stop():
+    from wallpaper_service import service
+    try:
+        return await asyncio.to_thread(service.stop)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 
 # ---------- Mixamo 代理下载服务 ----------
@@ -5970,9 +6014,15 @@ async def _spawn_one_sub_agent(ws: WebSocket, state, r: dict) -> None:
     try:
         worker = await _get_sub_agents().spawn(
             ws, state, task, title=title,
-            extra={"note": note},
+            extra={"note": note,
+                   "horizon": str(r.get("horizon") or ""),
+                   "mandate_readonly": bool(r.get("mandate_readonly"))},
             profile=profile,
         )
+        if getattr(worker, "status", "") == "error":
+            # 授权门禁拒绝：worker 已自己汇报给主智能体，这里不再当成「已下发」。
+            logger.warning(f"[SubAgent] 拒绝《{worker.title}》[{worker.id}]：{worker.error}")
+            return
         logger.info(f"[SubAgent] 已下发子智能体「{title}」[{worker.id}]"
                     + (f"（档案 {profile}）" if profile else ""))
     except Exception as e:
@@ -8947,6 +8997,35 @@ if __name__ == "__main__":
             logger.warning(f"[HotReload] 技能/插件热重载失败: {e}")
 
     start_hot_reload(on_ext_reload=_hot_reload_ext_callback)
+
+    # 小智 ESP32 音乐固件只能走明文 HTTP：设备侧没配 CA 证书包（sdkconfig.defaults*
+    # 里没有 MBEDTLS_CERTIFICATE_BUNDLE，main/ 里也没有 esp_crt_bundle_attach），
+    # 而且本机证书是自签的 —— 两条都过不了 TLS 校验。所以 HTTPS 模式下再起一个
+    # 只挂音乐接口的明文监听，专门服务局域网里的硬件。
+    # 端口用 DABAI_XZ_PORT 覆盖，设 0 关闭。
+    if use_https:
+        # 音乐服务台已剥离为独立服务（wife_bot/mcp-console/servers/xz-music），默认不开这一路，
+        # 端口留给它独占；临时想在大白里再开一份，设 DABAI_XZ_PORT=8091 之类换端口。
+        try:
+            _xz_port = int(_os.environ.get("DABAI_XZ_PORT", "0"))
+        except ValueError:
+            _xz_port = 0
+        if _xz_port > 0:
+            try:
+                import threading as _threading
+
+                _xz_app = FastAPI(title="dabai-xz-device")
+                _xz_app.include_router(music_device.router)
+                _xz_socks = _listen_sockets(_xz_port)
+                _xz_cfg = uvicorn.Config(_xz_app, host="0.0.0.0", port=_xz_port,
+                                         log_level="warning")
+                _threading.Thread(target=uvicorn.Server(_xz_cfg).run,
+                                  kwargs={"sockets": _xz_socks}, daemon=True,
+                                  name="xz-device-http").start()
+                print(f"  小智音乐(明文) : http://{ip}:{_xz_port}"
+                      f"/api/music/xz/song?song=晴天")
+            except Exception as _e:
+                logger.warning(f"小智音乐明文监听启动失败（不影响主服务）: {_e}")
 
     if use_https:
         _run_server(SERVER_PORT, str(cert_file), str(key_file))

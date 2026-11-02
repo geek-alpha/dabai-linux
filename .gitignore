@@ -314,3 +314,27 @@ skills/lark/.device_code
 /tmp_*.py
 /outputs/
 /dabai-code-review/
+
+# ── 发布前清理：变量未展开的目录 + 本机 SDK/密钥 + 项目运行态（2026-11-02 补）──
+# 判据：下面三条是命令行里 `%VAR%` 没展开、原样落成目录名的垃圾——
+#   %KD%/debug.keystore        Android 调试签名密钥，进历史等于把密钥发出去
+#   %SDK%/cmdline-tools/...    Android SDK 命令行工具，几百 MB 的 jar
+#   {                          某次花括号没被 shell 吃掉的零字节残留
+# tools_android/ 同理，装的是 platform-tools 二进制（adb.exe 那套）。
+# 这些一旦被 `git add -A` 卷进发行版，包体积爆掉且事后极难从历史里彻底清除。
+/%KD%/
+/%SDK%/
+/{
+/tools_android/
+
+# 项目档案与项目会话是每台机器各不相同的运行态，属于「经历」而非「基因组」：
+# 它们被提交进仓库，别的实例一次硬更新就会把自己机器的项目记忆换成这台机器的。
+/project_profiles.json
+/project_session.json
+
+# 根目录一次性探针，与上面的 /_tmp_* 同类：录音、TTS、选品、时序调试留下的脚本与产物
+/_*.py
+/_*.wav
+/_*.mp3
+/_*.err
+/pl_*.json

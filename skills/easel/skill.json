@@ -5,7 +5,7 @@
   "description": "直接驱动 Easel（D:\\AI\\repos\\Easel）的脚本层做短视频：配音/字幕/卡片/合成/发布，不经过它自带的 openclaw agent。",
   "author": "dabai",
   "enabled": true,
-  "disclosure": "full",
+  "disclosure": "on_demand",
   "prompt": "【技能 Easel 直连】做短视频/配音/字幕/卡片时，直接调 Easel 脚本层，**不要走 `easel chat` / `easel skill`**（那会再起一个 openclaw agent，人设偏好会在它的会话压缩里丢，音色跑偏就是这么来的）。两个工具：`easel_check` 先体检（根目录/解释器/人设音色/脚本清单/ffmpeg/最近产物）；`easel_run(script, args, timeout)` 执行白名单脚本，cwd 自动落在 Easel 根、自动注入 .env 与 UTF-8，回读产物是否存在。常用：tts（配音，不带 --engine 即命中 .env 的 VOICE_LOCAL 克隆音色）、assemble（分镜+配音+BGM→final.mp4）、tts_index（本地克隆音色底层，含 check/speak）、render_card（HTML→图）、video_ops / audio_ops（ffmpeg 封装）、subtitle_ops、model_registry（查已配置模型）。人设类配置（音色/字体/水印）的唯一真相源是 Easel 根 `.env`——改配置改那里，别在单条命令里塞临时参数；产物约定 `outputs/<主题>/final.mp4`，素材在 `outputs/<主题>/assets/`。交付前用 ffprobe 核时长/分辨率，抽帧目视，别只报「已生成」。",
   "tools": [
     {

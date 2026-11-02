@@ -319,3 +319,73 @@ def test_comment_metrics_fields_are_recorded():
     lines = _agent_lines()
     for f in ("inject_lines", "comment_lines", "placeholder_comments"):
         assert any(f'"{f}": eff_' in l for l in lines), f
+
+
+# ---------- 契约 7：盲改即时反馈（把事实放到决策点，不靠加长提示词） ----------
+#
+# 背景（2026-10-24 审计）：规则区「证据优先」501 字符是最大一块，实测盲改率仍 28.5%
+# （396/1389 次编辑的目标区间此前没读过）。规则离决策点太远——改的那一刻才需要知道
+# 「这段我没读过」。这些用例钉住提示的行为，钉不住行为是否改善（那要看 turn_metrics
+# 的 blind_edits 随时间是否下降），但能钉住「机制有没有出口」。
+
+def test_blind_edit_hint_names_file_span_and_next_step():
+    mod = _load_agent()
+    s = _mk()
+    w = mod.AIAgent._watch_read_edit
+    h = mod.AIAgent._blind_edit_hint
+    assert h(s) == "", "没盲改时不许出声"
+    w(s, "code_edit", {"file": "a/b/c.py", "line_start": 5, "line_end": 8})
+    out = h(s)
+    assert "c.py" in out, f"必须点出文件名，实际：{out}"
+    assert "5-8 行" in out, f"必须点出行区间，实际：{out}"
+    assert "code_edit" in out, f"必须点出是哪个工具改的，实际：{out}"
+    assert "code_read" in out, "必须给出下一步动作，否则只是报错"
+
+
+def test_blind_edit_hint_fires_once_per_round():
+    mod = _load_agent()
+    s = _mk()
+    w = mod.AIAgent._watch_read_edit
+    h = mod.AIAgent._blind_edit_hint
+    w(s, "code_edit", {"file": "a.py", "line_start": 5})
+    w(s, "code_edit", {"file": "b.py", "line_start": 9})
+    assert h(s), "首条盲改必须播报"
+    assert h(s) == "", "一轮只报一次——同一句提示刷 N 次会被当成噪音忽略"
+    assert s._blind_edits == 2, "提示收敛不能影响埋点：计数仍是全量"
+
+
+def test_blind_edit_hint_silent_when_target_was_read():
+    mod = _load_agent()
+    s = _mk()
+    w = mod.AIAgent._watch_read_edit
+    h = mod.AIAgent._blind_edit_hint
+    w(s, "code_read", {"files": "a.py:1-20"})
+    w(s, "code_edit", {"file": "a.py", "line_start": 5, "line_end": 8})
+    assert h(s) == "", "读过再改不是盲改，不许误报"
+
+
+def test_blind_edit_hint_dropped_at_turn_entry():
+    mod = _load_agent()
+    s = _mk()
+    w = mod.AIAgent._watch_read_edit
+    h = mod.AIAgent._blind_edit_hint
+    w(s, "code_edit", {"file": "a.py", "line_start": 5})
+    mod.AIAgent._reset_read_edit_watch(s)
+    assert h(s) == "", "轮入口清零后不许带上一轮的旧事实"
+
+
+def test_blind_hint_hooked_on_both_branches():
+    """与 _watch_read_edit 同款断言：只挂一条分支 = 机制没有出口。"""
+    lines = _agent_lines()
+    calls = [i for i, l in enumerate(lines) if "self._blind_edit_hint()" in l]
+    assert len(calls) == 2, f"两条工具执行分支必须同挂，实际 {len(calls)} 处"
+    for i in calls:
+        ctx = "\n".join(lines[i:i + 12])
+        assert "eff_blind_hints += 1" in ctx, f"第 {i + 1} 行的出口没有埋点计数"
+
+
+def test_blind_hint_counter_declared_and_reported():
+    """出口计数必须初始化并落 turn_metrics，否则「提示到底发出去没有」无从回答。"""
+    src = "\n".join(_agent_lines())
+    assert "eff_blind_hints = 0" in src, "计数器没初始化，分支里 += 会直接 NameError"
+    assert '"blind_hints": eff_blind_hints' in src, "没落 turn_metrics，审计看不见出口"

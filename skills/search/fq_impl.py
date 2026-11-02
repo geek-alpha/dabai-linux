@@ -121,6 +121,7 @@ def fq_ctl(args: dict) -> str:
     elif action in ("start", "update"):
         if not target:
             return f"{action} 必须指定协议（如 clash/xray/hy2 或编号 1-9）。"
+        cmd_args.append(target)
         if args.get("ip_source") is not None:
             cmd_args += ["-Ip", str(int(args["ip_source"]))]
         if action == "update" and not args.get("confirm_update"):

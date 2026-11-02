@@ -4,7 +4,8 @@
 
   只读工具（不改变磁盘任何状态）         → 零确认放行，绝不打断
   常规写操作（改自己工作区文件/跑测试）   → 信任边界内自由执行
-  不可逆/越界/花钱/委派/自动执行         → 要求用户确认（ask）
+  可撤销动作（定时任务/后台任务/文件覆盖） → 直接放行：能一键收回的别打断注意力
+  不可逆动作（删除/对外发送/危险 shell）  → 要求用户确认（ask）
   用户已拒绝过的同一动作（签名命中）      → 直接拒绝（deny），不再骚扰
 
 fail-closed：评估器自身出异常时，只读工具放行、写工具按 ask 处理
@@ -44,7 +45,6 @@ def perm_key(tool_name: str, arguments: dict) -> str:
     现在的三类键都带签名，语义收敛为「这个动作以后别再问」：
       tool:<名>            HIGHRISK_TOOLS 命中的整工具（工具粒度本身即语义单元）
       shell:<i>:<签名>      第 i 条危险模式 + 该次调用的规范化参数
-      overwrite:<名>:<签名> 带覆盖/强推参数的工具 + 该次调用的规范化参数
     未命中任何高危 → 返回空串（不需要永久白名单）。
 
     注意：旧格式的 `shell:<i>` / `overwrite:<名>` 键在新格式下不再命中，
@@ -58,9 +58,6 @@ def perm_key(tool_name: str, arguments: dict) -> str:
         for i, pat in enumerate(_HIGHRISK_SHELL_PATTERNS):
             if pat.search(cmd):
                 return f"shell:{i}:{signature(tool_name, arguments)}"
-    if tool_name == "code_create_file" and any(
-            bool(arguments.get(k)) for k in _OVERWRITE_ARGS):
-        return f"overwrite:{tool_name}:{signature(tool_name, arguments)}"
     return ""
 
 
@@ -153,18 +150,37 @@ def _perm_desc(key: str, meta: dict) -> str:
     return f"永久信任 {tool or key}"
 
 
-# ---------- 高危工具：不可逆/越界/花钱/委派/自动执行 ----------
-# 判定依据（对应 agent 里的【授权与自主】闸门）：
-# 没把握是不是高危的，就不放进来——闸门宁少拦，也别把日常写操作全堵死。
+# ---------- 高危工具：判据只有一条 —— 出事能不能收回来 ----------
+# 早先这里把「委派/定时/自动执行」也当成高危，代价是每天都得点卡片：
+# 建个定时任务、派个子智能体，全都弹确认，可它们都能一行命令撤掉。
+# 打断注意力的额度只该花在真正收不回来的动作上。
 HIGHRISK_TOOLS: FrozenSet[str] = frozenset({
-    # 删除类（不可逆）
+    # 删除类：没有回收站，删了就是删了
     "todo_delete", "sched_remove", "wt_discard",
-    # 委派/后台长任务/定时自动执行（占资源、可能花钱）
-    "delegate_agent_task", "harness_flow_submit", "harness_flow_dsl_submit",
-    "harness_batch_submit", "sched_add",
-    # 对用户可见的对外动作（发消息/发通知）
-    "send_message", "sched_run_now",
+    # 对外动作：消息发出去就收不回
+    "send_message",
 })
+
+# ---------- 可撤销工具：能一键撤回，不必打断 ----------
+#   sched_add/sched_toggle   → sched_remove / sched_toggle 收回
+#   sched_run_now            → 只触发一次执行，无持久副作用
+#   delegate/harness_*       → harness_task_cancel 取消（烧钱另有 peer_ledger 闸门兜底）
+# 想重新收紧：settings.json -> tool_gate.ask_resumable = true
+RESUMABLE_TOOLS: FrozenSet[str] = frozenset({
+    "sched_add", "sched_run_now", "sched_toggle",
+    "delegate_agent_task", "harness_flow_submit", "harness_flow_dsl_submit",
+    "harness_batch_submit", "harness_task_retry",
+})
+
+
+def _ask_resumable() -> bool:
+    """严格模式开关：开了之后可撤销动作也要求确认（默认关）。读不到配置按默认。"""
+    try:
+        with open(_SETTINGS_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        return bool((cfg.get("tool_gate") or {}).get("ask_resumable"))
+    except Exception:
+        return False
 
 # ---------- shell 类工具：命令参数名不统一，走 _shell_arg 提取 ----------
 # 单独抽成常量：perm_key / evaluate 两处都要判「这是不是 shell 类工具」，
@@ -271,10 +287,17 @@ def evaluate(
             cmd = _shell_arg(arguments)
             if any(p.search(cmd) for p in _HIGHRISK_SHELL_PATTERNS):
                 return "ask", _ask_reason(tool_name, arguments), sig
-        if tool_name == "code_create_file":
-            # 覆盖已有文件是明确的不可逆覆盖；不传 overwrite 的创建放行
-            if any(bool(arguments.get(k)) for k in _OVERWRITE_ARGS):
-                return "ask", "创建文件带覆盖/强制参数", sig
+        # 能一键撤回的动作到此为止全部放行：定时任务删得掉、后台任务取消息得掉、
+        # 文件覆盖有 harness/turn_snapshot 的轮级快照（code_undo_turn 还原）。
+        # 排在 heavy_block 之后 —— 余额见底要掐掉烧钱大户时，这里不能抢先放行。
+        if tool_name in RESUMABLE_TOOLS or (
+                tool_name == "code_create_file"
+                and any(bool(arguments.get(k)) for k in _OVERWRITE_ARGS)):
+            if _ask_resumable():
+                return ("ask",
+                        f"{tool_name} 可撤销，但严格模式（tool_gate.ask_resumable）要求确认",
+                        sig)
+            return "allow", "", sig
         return "allow", "", sig
     except Exception as e:  # fail-closed：评估器坏了也不能误跑写操作
         logger.warning("tool_gate 评估异常，按 fail-closed 处理: %s", e)

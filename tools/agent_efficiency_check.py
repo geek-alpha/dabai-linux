@@ -75,8 +75,14 @@ check("10 组样本数值与旧公式完全一致（历史校准数据不作废�
 print("\n[2] _compact_tool_history 等价性（增量维护不能改结果）")
 
 
-def _naive_compact(messages, budget, keep_rounds, retro_cap):
-    """旧实现复刻：每个旧轮压完都全量重算 token。"""
+def _naive_compact(messages, budget, keep_rounds, retro_cap, hysteresis=1.0):
+    """旧实现复刻：每个旧轮压完都全量重算 token。
+
+    hysteresis 必须与被测实现同口径：不改它，滞回设计（一次压到 budget×它）
+    会被当成「增量维护算错了」——实测文本协议用例误报 8 条差异，传 1.0 即 0 差异。
+    等价性要验的是「增量 vs 全量重算」，不是「有没有滞回」。
+    """
+    target = max(1, int(budget * max(0.1, min(1.0, float(hysteresis)))))
     def est(m):
         return estimate_tokens(str(m.get("content") or ""))
 
@@ -119,7 +125,7 @@ def _naive_compact(messages, budget, keep_rounds, retro_cap):
                 c = str(m.get("content") or "")
                 if len(c) > A.ASSISTANT_RETRO_CAP:
                     m["content"] = c[:A.ASSISTANT_RETRO_CAP] + "…"
-        if over_budget and sum(est(m) for m in messages) <= budget:
+        if over_budget and sum(est(m) for m in messages) <= target:
             break
 
     if sum(est(m) for m in messages) > budget and tool_groups:
@@ -164,7 +170,7 @@ for label, rounds, rlen, budget, tp in CASES:
     a = build_history(rounds, rlen, tp)
     b = build_history(rounds, rlen, tp)
     A._compact_tool_history(a, budget=budget, keep_rounds=1)
-    _naive_compact(b, budget, 1, A._tool_result_retro_cap())
+    _naive_compact(b, budget, 1, A._tool_result_retro_cap(), A._compact_hysteresis())
     diff = [i for i in range(len(a)) if a[i].get("content") != b[i].get("content")]
     check("%s：压缩结果与旧逻辑逐条一致" % label, not diff,
           "差异 %d 条 %s" % (len(diff), diff[:5]) if diff else "")

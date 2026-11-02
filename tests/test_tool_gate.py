@@ -53,13 +53,27 @@ def test_常规写操作信任边界内放行():
 
 
 @pytest.mark.parametrize("tool", [
-    "todo_delete", "sched_remove", "wt_discard",
-    "delegate_agent_task", "harness_flow_submit", "sched_add",
+    "todo_delete", "sched_remove", "wt_discard", "send_message",
 ])
-def test_高危工具名_ask(tool):
+def test_不可逆工具_ask(tool):
     v, reason, _ = evaluate(tool, {}, {}, {}, {})
     assert v == "ask"
     assert reason
+
+
+@pytest.mark.parametrize("tool", sorted(tool_gate.RESUMABLE_TOOLS))
+def test_可撤销工具_直接放行(tool):
+    """建个定时任务、派个子智能体都能一行命令撤掉——不该为它们点卡片。"""
+    v, _, _ = evaluate(tool, {}, {}, {}, {})
+    assert v == "allow"
+
+
+@pytest.mark.parametrize("tool", ["sched_add", "delegate_agent_task"])
+def test_严格模式_可撤销工具仍ask(tool, monkeypatch):
+    monkeypatch.setattr(tool_gate, "_ask_resumable", lambda: True)
+    v, reason, _ = evaluate(tool, {}, {}, {}, {})
+    assert v == "ask"
+    assert "严格模式" in reason
 
 
 def test_shell危险命令_ask():
@@ -76,7 +90,14 @@ def test_shell安全命令_放行():
     assert v == "allow"
 
 
-def test_创建文件带覆盖参数_ask():
+def test_创建文件带覆盖参数_放行():
+    """覆盖前的旧内容由 harness/turn_snapshot 的轮级快照兜住（code_undo_turn 可还原）。"""
+    v, _, _ = evaluate("code_create_file", {"path": "x.py", "overwrite": True}, {}, {}, {})
+    assert v == "allow"
+
+
+def test_创建文件带覆盖参数_严格模式下ask(monkeypatch):
+    monkeypatch.setattr(tool_gate, "_ask_resumable", lambda: True)
     v, _, _ = evaluate("code_create_file", {"path": "x.py", "overwrite": True}, {}, {}, {})
     assert v == "ask"
 
@@ -230,16 +251,10 @@ def test_perm_key_shell按危险模式分桶():
     assert k1 != k2  # 不同危险模式 → 不同桶，精确放行
 
 
-def test_perm_key_overwrite按目标文件分桶():
-    """覆盖类永久键必须带动作签名：同工具不同目标的覆盖互不牵连。
-
-    旧实现键为 `overwrite:code_create_file`（无签名）——用户对 a.py 点过『总是允许』，
-    覆盖 b.py 也不再弹卡，授权粒度被从「这一次」放大成「这一整类」。现改为带签名。
-    """
-    k1 = tool_gate.perm_key("code_create_file", {"path": "a.py", "overwrite": True})
-    k2 = tool_gate.perm_key("code_create_file", {"path": "b.py", "overwrite": True})
-    assert k1.startswith("overwrite:code_create_file:")
-    assert k1 != k2  # 不同目标文件 → 不同桶，精确放行
+def test_perm_key_覆盖与可撤销工具不再建桶():
+    """不再 ask 的动作不需要永久白名单键：留着只会让 settings.json 越积越脏。"""
+    assert tool_gate.perm_key("code_create_file", {"path": "a.py", "overwrite": True}) == ""
+    assert tool_gate.perm_key("sched_add", {}) == ""
 
 
 def test_perm_key_普通工具无桶():

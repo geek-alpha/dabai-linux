@@ -1,5 +1,6 @@
 {
   "_comment": "MCP server 配置：name -> {url, headers} 或 {command, args, env, cwd}。远程 server 写 url（Streamable HTTP），本地 server 写 command；mcp_connect 传过配置会自动写这里；下划线开头的键只是注释，不算 server。",
+  "_rea_note": "REA 逆向工程（github.com/morluto/rea，npm rea-agents）。stdio MCP，207 个工具，无需本机常驻；静态 JS/Electron 分析零依赖，原生二进制反编译需 Ghidra 12.1.x + JDK21 并在 env 里补 GHIDRA_INSTALL_DIR/JAVA_HOME/REA_ANALYSIS_PROVIDER=ghidra。详见 skills/rea/SKILL.md。",
   "fs": {
     "command": "npx",
     "args": [
@@ -80,6 +81,19 @@
       "BAMBU_SERIAL": "${file:data/bambu_lab.json#serial}",
       "MCP_ALLOW_EXECUTABLE_ARG": "1",
       "SLICER_PATH": "D:\\Bambu Studio\\bambu-studio.exe"
+    }
+  },
+  "rea": {
+    "command": "npx",
+    "args": [
+      "-y",
+      "rea-agents@6.7.0",
+      "mcp"
+    ],
+    "env": {
+      "GHIDRA_INSTALL_DIR": "D:\\tools\\ghidra_12.1.4_PUBLIC",
+      "JAVA_HOME": "D:\\tools\\jdk-21",
+      "REA_ANALYSIS_PROVIDER": "ghidra"
     }
   }
 }

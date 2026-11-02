@@ -1040,17 +1040,21 @@ def critique_pack() -> str:
 # 下一轮读接力棒的人（下一个进程）就会在错的账本里找下一步。
 LEDGER_FILE = ROOT / "long_horizon.json"
 LEDGER_ID_BY_PREFIX = {
-    "rules": "self-iterate",        # 自指机制类缺口（rules:plan_rate / rules:verify_rate）
-    "recidivism": "self-iterate",   # 同错复发
-    "self-iterate": "self-iterate",
-    "self-evolution": "self-iterate",  # 旧名：self-evolution 2026-09-26 并入 longrun-engine 后退役
+    "rules": "self-evolution",        # 自指机制类缺口（rules:plan_rate / rules:verify_rate）
+    "recidivism": "self-evolution",   # 同错复发
+    "self-iterate": "self-evolution",
+    "self-evolution": "self-evolution",
     "learn": "hermes-learning-loop",  # 学习轮：学到的做法记在学习闭环那本账上
 }
 
 # 「自我迭代自己的账本」的候选 id，按优先级排。台账里一本都不在时返回空串，不拿别的
 # 账本顶上：rules:*/recidivism:* 是自指缺口，记进事业线会把两本账搅在一起。
-# 2026-09-26 之前候选是 (self-evolution, self-iterate)，前者退役后只剩后者。
-SELF_LEDGER_CANDIDATES = ("self-iterate",)
+#
+# 2026-11-02 核对：本机台账活跃 projects 里是 self-evolution（标题「自我进化闭环」），
+# archived 区 6 项里没有它；self-iterate 这个名字从来没在台账里出现过。
+# 两个都留在候选里，是因为硬编码单个名字会在「那本账不叫这个名字」的机器上退回空串，
+# 任务书就渲染出 `<id>` 占位符、执行体只能自选 id。按存在性挑，不靠名字赌。
+SELF_LEDGER_CANDIDATES = ("self-evolution", "self-iterate")
 
 
 def ledger_ids() -> list:

@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
-NAMES = ("long_horizon", "lessons", "conviction", "peer")
+NAMES = ("long_horizon", "lessons", "conviction", "peer", "project")
 
 _ALIASES = {
     "long_horizon": "long_horizon", "longterm": "long_horizon", "long-term": "long_horizon",
@@ -19,6 +20,9 @@ _ALIASES = {
     "lessons": "lessons", "lesson": "lessons", "经验库": "lessons", "经验": "lessons",
     "conviction": "conviction", "convictions": "conviction", "信条": "conviction",
     "peer": "peer", "联邦": "peer", "联邦来信": "peer",
+    # 项目档案：我对某个项目「怎么跑、当初为什么这么定、上次验到哪」的持久认知
+    "project": "project", "profile": "project", "档案": "project", "项目": "project",
+    "project_profile": "project",
 }
 
 LESSON_INDEX_CHARS = 100   # 索引每条的主题句长度：索引是用来「认出该读哪条」的
@@ -155,11 +159,77 @@ def _peer(key: str = "") -> str:
     return "\n".join(out)
 
 
+_PROFILE_MOD = None
+
+
+def _profile_mod():
+    """按文件路径加载 tools/project_profile.py，复用它的渲染（不复制一套口径）。
+
+    不用 import tools.xxx：harness 被运行时以各种 cwd 装载，sys.path 里不一定有根目录。
+    """
+    global _PROFILE_MOD
+    if _PROFILE_MOD is None:
+        try:
+            from tools import project_profile as mod
+        except Exception:
+            import importlib.util as ilu
+            spec = ilu.spec_from_file_location(
+                "_proj_profile", str(_base_dir() / "tools" / "project_profile.py"))
+            mod = ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        _PROFILE_MOD = mod
+    return _PROFILE_MOD
+
+
+def _project(key: str = "") -> str:
+    """项目档案：不带 key=列全部；带 id=目录层；带 id#facts=单节正文。
+
+    key 支持 `<id>#<节>`——这是渐进披露的取数口径：每轮只常驻目录，
+    具体判据/证据链/决策理由在真要引用时才拉，别让整份档案压在每轮上下文里。
+    """
+    d = _load("project_profiles.json")
+    ps = d.get("projects") or {}
+    if not ps:
+        return ("还没有项目档案。建第一份：python tools/project_profile.py probe "
+                "<项目id> --root <代码路径>")
+    if key:
+        pid, _, sec = key.partition("#")
+        pid, sec = pid.strip(), sec.strip()
+        p = ps.get(pid)
+        if p is None:
+            return f"没有这个项目的档案：{pid}。已有：{', '.join(sorted(ps))}"
+        try:
+            mod = _profile_mod()
+            return mod.section(p, sec) if sec else mod.index(p)
+        except Exception as e:
+            return f"项目档案渲染失败：{e.__class__.__name__}: {e}"
+    out = [f"项目档案（{len(ps)} 份）："]
+    for pid, p in sorted(ps.items()):
+        line = f"- {pid}"
+        if p.get("root"):
+            line += f" 根={p['root']}"
+        f = p.get("focus") or {}
+        if f.get("now"):
+            line += f" 焦点={_clip(f['now'], 50)}（{f.get('t', '')}）"
+        out.append(line)
+    out.append('取单个项目：context_read("project", "<id>") 给目录；'
+               '"<id>#facts" 给单节；"<id>#all" 给全文')
+    return "\n".join(out)
+
+
+def current_work_dir() -> str:
+    """当前工作区，口径同 server.py:_workspace_current（codex work_dir 优先，桥接 cwd 兜底）。"""
+    wd = str(((_load("codex_config.json").get("agent") or {}).get("work_dir")) or "").strip()
+    return wd or str(_load("harness_bridge.json").get("cwd") or "").strip()
+
+
+
 _READERS = {
     "long_horizon": _long_horizon,
     "lessons": _lessons,
     "conviction": _conviction,
     "peer": _peer,
+    "project": _project,
 }
 
 
@@ -200,6 +270,13 @@ def brief() -> str:
             parts.append(f"经验库 {n} 条")
     except Exception:
         pass
+    # 项目档案：不加这一行我会忘了它存在——档案再全，想不起来拉就等于没有
+    try:
+        n = len(_load("project_profiles.json").get("projects") or {})
+        if n:
+            parts.append(f"项目档案 {n} 份")
+    except Exception:
+        pass
     try:
         d = _load("conviction.json")
         n = len(d.get("convictions") or [])
@@ -218,5 +295,6 @@ def brief() -> str:
     if not parts:
         return ""
     return ("【跨会话状态·摘要】" + "；".join(parts) + "。"
-            '要读全文调 context_read(name)：name=long_horizon/lessons/conviction/peer，'
-            "可带 key 取单条（如 context_read(\"long_horizon\", \"self-iterate\")）。")
+            '要读全文调 context_read(name)：name=long_horizon/lessons/conviction/peer/project，'
+            "可带 key 取单条（如 context_read(\"long_horizon\", \"self-iterate\")、"
+            "context_read(\"project\", \"<项目id>\")）。")

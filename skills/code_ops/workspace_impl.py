@@ -29,6 +29,9 @@ import aiohttp
 # 自请求基址不能硬编码：nginx 前置 TLS 终结模式下（settings.json harness.http_only=true
 # 或 env DABAI_HTTP_ONLY=1）server 只监听回源端口 8001，本机 8000 无人监听。
 # 实测 09-22 硬编码 https://127.0.0.1:8008 导致 workspace_* 全部报 Cannot connect。
+# 2026-11-02：兜底改回 8000（与 server.py:132 的 SERVER_PORT 默认值一致）。写死 8008
+# 只适配「本机 8000 被占、靠 DABAI_PORT=8008 拉起」这一种情况，换台机器就全错；
+# 运行期的真实端口由 server.py:8849 写进 DABAI_SELF_BASE 走上面那个分支，不靠兜底猜。
 _SETTINGS_PATH = Path(__file__).resolve().parents[2] / "settings.json"
 
 
@@ -43,7 +46,7 @@ def _server_base() -> str:
             cfg.get("harness", {}).get("http_only", False))
     except Exception:
         http_only = False
-    return "http://127.0.0.1:8001" if http_only else "https://127.0.0.1:8008"
+    return "http://127.0.0.1:8001" if http_only else "https://127.0.0.1:8000"
 
 # 自签名证书：默认校验证书会抛 SSL 错误，这里显式不校验（与前端浏览器访问一致）
 _SSL_CTX = ssl.create_default_context()

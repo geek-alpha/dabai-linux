@@ -43,6 +43,42 @@ _STATUS_LABEL = {
     ST_CANCELLED: "已取消",
 }
 
+# 交付报告（借鉴 dsh 的 Report stage）：只回自由文本，主控没法机械判断「它是要我做决定、
+# 还是失败了、还是做完可用」，只能整段读一遍再猜。让子智能体末行固定打一个标签，主控直接分桶。
+RP_READY = "ready"
+RP_BLOCKED = "blocked"
+RP_FAILED = "failed"
+RP_DROPPED = "dropped"
+_REPORT_LINE_RE = re.compile(
+    r"^[ \t>*_`-]*REPORT[ \t]*[:：][ \t]*[*_`]*[ \t]*(ready|blocked|failed|dropped)[ \t]*"
+    r"[|｜:：\-—]?[ \t]*(.*)$",
+    re.I | re.M)
+
+
+def parse_report(text: str) -> dict:
+    """从子智能体的最终结论里取出交付阶段标签。
+
+    取最后一条匹配：提示词里写了格式示例，模型转述规则时常把示例一起打出来，
+    认第一条会把示例当成结论。
+    """
+    out = {"stage": "", "summary": "", "detail": "", "question": ""}
+    if not text:
+        return out
+    hits = list(_REPORT_LINE_RE.finditer(text))
+    if not hits:
+        return out
+    m = hits[-1]
+    out["stage"] = m.group(1).lower()
+    parts = [p.strip() for p in re.split(r"[|｜]", m.group(2) or "") if p.strip()]
+    if parts:
+        out["summary"] = parts[0][:200]
+    if len(parts) > 1:
+        out["detail"] = " | ".join(parts[1:])[:400]
+    if out["stage"] == RP_BLOCKED:
+        out["question"] = (out["summary"] or out["detail"])[:200]
+    return out
+
+
 MAX_CONCURRENT = 4          # 全局并发上限（超出排队），可经 settings.json -> agent.sub_max_concurrent 覆盖
 MAX_ROUNDS = 0             # 单 worker 最大「思考+工具」轮次（0=不限制，与主智能体一致），可经 settings.json -> agent.sub_max_tool_rounds 覆盖
 MAX_RUNTIME = 2 * 60 * 60       # 单 worker 最长运行时间（秒），防悬挂（默认 2 小时）
@@ -256,6 +292,73 @@ def _fit_result(tool_name: str, text) -> str:
 
 
 
+def _mandate_gate(horizon, readonly: bool = False) -> tuple:
+    """子智能体动手前的授权门禁，返回 (放行?, 强度, 拒绝原因)。
+
+    为什么拦在这一层：spawn 是所有派活路径（工具调用 / 批量派发 / 定时任务）的
+    唯一收口。拦在工具层只会漏掉别的入口——这正是 dsh 把 Mandate 放在执行边界而非
+    提示词里的理由。没绑定长期项目 = 主人当场点的活，放行；绑定但只有 observe
+    的，只能派只读调研，不能派写任务的活。
+    """
+    pid = str(horizon or "").strip()
+    if not pid:
+        return True, "", ""
+    try:
+        from tools.long_horizon import gate
+    except Exception as e:
+        return False, "", f"授权台账读不出来（{e}），无凭据不动手"
+    return gate(pid, "read" if readonly else "write")
+
+
+# 只读授权（observe）下子代理不许调的工具。比 agent._SCOPE_MUTATING_TOOLS 严：
+# 那份集合故意排除 shell_run（只读诊断常态，宁可漏报），但门禁漏一个就等于没有。
+_READONLY_DENIED_TOOLS = frozenset({
+    "code_edit", "code_create_file", "code_append", "code_patch", "code_undo_turn",
+    "shell_run", "delegate_agent_task", "sub_agent_spawn", "harness_flow_submit",
+    "harness_flow_dsl_submit", "image_gen_create", "sched_add", "sched_remove",
+    "todo_create", "todo_update", "todo_delete", "linux_gpio", "linux_notify",
+    "music_play", "switch_character_model", "appearance_set",
+})
+
+
+def _blocked_tool(worker, name: str) -> str:
+    """只读授权下拦截写工具，返回拒绝文本；不该拦的返回空串。"""
+    if not (worker.extra or {}).get("mandate_readonly"):
+        return ""
+    if name not in _READONLY_DENIED_TOOLS:
+        return ""
+    pid = (worker.extra or {}).get("horizon") or ""
+    return (f"被授权门禁拦截：{pid} 当前只有 observe（只观察）强度，本次子代理是只读任务，"
+            f"不能调用 {name}。把结论写成建议汇报，或在 mandate 授权后再动手。")
+
+
+
+def _mandate_boundary_text() -> str:
+    """给子智能体的授权边界声明：哪些长期项目它只能读、不能改。
+
+    子智能体是新会话，看不见主对话里的授权上下文；不显式声明，它会把「台账里有
+    这个项目」当成「我可以改这个项目」。
+    """
+    try:
+        from tools.long_horizon import strengths_map
+        m = strengths_map()
+    except Exception:
+        return ""
+    if not m:
+        return ""
+    auto = [k for k, (st, _w) in m.items() if st == "auto"]
+    other = [k for k, (st, _w) in m.items() if st != "auto"]
+    lines = ["【授权边界（mandate）】"]
+    if other:
+        lines.append("以下长期项目你没被授权动手，只能读、只能汇报，不许改："
+                     + "、".join(other))
+    if auto:
+        lines.append("可以动手的：" + "、".join(auto))
+    if not auto:
+        lines.append("当前没有任何项目被授权动手——你的交付物是分析和建议，不是改动。")
+    return "\n".join(lines)
+
+
 def _load_profile(pid: str) -> Optional[dict]:
     """读智能体档案。未指定 / 不存在 / 读盘失败 → None（退回全能力通用执行者）。
 
@@ -362,7 +465,11 @@ SUB_SYSTEM = (
     "5. 任务完成或无法继续时，停止调用工具，直接用简洁的中文输出最终结果/结论；\n"
     "6. 输出要可直接使用：结论、关键数字或文件路径，不要客套话；\n"
     "7. 你有与主智能体相同的全部工具能力（含技能说明书），长任务可连续多轮调用工具，"
-    "没有轮数限制；遇到反爬/失败自动换思路重试，不要轻易放弃。"
+    "没有轮数限制；遇到反爬/失败自动换思路重试，不要轻易放弃；\n"
+    "8. 最后一条消息的末行是一行交付报告，格式 `REPORT: <stage> | <一句话结论> | <证据>`，"
+    "stage 只能填 ready（做完、可直接验收）/ blocked（卡在只有人能定的问题上，第一段就写那个问题）/ "
+    "failed（没做成，写清卡点）/ dropped（查明无需动手）。"
+    "这一行是给主控机械识别的，正文里不要提前写，也不要改格式。"
 )
 
 
@@ -372,7 +479,7 @@ class SubAgent:
     __slots__ = (
         "id", "kind", "title", "task", "status", "logs", "result", "error",
         "ws", "owner", "extra", "created_at", "updated_at",
-        "task_ref", "loop_task", "watchdog", "cancelled", "profile",
+        "task_ref", "loop_task", "watchdog", "cancelled", "profile", "report",
     )
 
     def __init__(self, task: str, title: str, ws, owner=None, extra: Optional[dict] = None,
@@ -389,6 +496,7 @@ class SubAgent:
         self.owner = owner
         self.extra = extra or {}
         self.profile = str(profile or "").strip()   # 智能体档案 id（""=全能力通用执行者）
+        self.report: dict = {}          # parse_report 解析出的交付阶段；没打 REPORT 行时为空
         self.created_at = time.time()
         self.updated_at = time.time()
         self.task_ref: Any = None        # 任务中心镜像 Task
@@ -409,6 +517,7 @@ class SubAgent:
             "status": self.status,
             "status_label": self.status_label,
             "profile": self.profile,
+            "report": dict(self.report),
             "created_at": int(self.created_at * 1000),
             "updated_at": int(self.updated_at * 1000),
         }
@@ -489,6 +598,24 @@ class SubAgentManager:
         if not task:
             raise ValueError("子智能体任务内容不能为空")
         worker = SubAgent(task, title, ws, owner, extra, profile)
+        ex = worker.extra or {}
+        readonly = bool(ex.get("mandate_readonly"))
+        ok, _st, reason = _mandate_gate(ex.get("horizon"), readonly)
+        if not ok:
+            # 拒绝也要登记成一条能查的失败记录：只抛异常的话，主智能体看到的是
+            # 「派出去了但没动静」，查不到是授权没过。
+            async with self._lock:
+                self._workers[worker.id] = worker
+            await self._mirror_create(worker)
+            hint = ""
+            try:
+                from tools.long_horizon import gate_hint
+                hint = gate_hint((worker.extra or {}).get("horizon"))
+            except Exception:
+                pass
+            await self._finish(worker, ST_ERROR,
+                               error=f"授权门禁拦截：{reason}。{hint}".strip())
+            return worker
         async with self._lock:
             self._workers[worker.id] = worker
             if len(self._workers) > _MAX_WORKERS:
@@ -530,13 +657,25 @@ class SubAgentManager:
         """给主智能体看的「正在干活的子进程」摘要（注入每轮对话动态状态）。"""
         run = [w for w in self._workers.values() if w.status == ST_RUNNING]
         queued = [w for w in self._workers.values() if w.status == ST_QUEUED]
-        if not run and not queued:
+        # blocked 的 worker 已经结束了，不进 run 列表——只看「在跑」等于看不见它的问题，
+        # 主控会一直当它在忙。限 30 分钟窗口，免得几小时前的旧提问每轮重复占上下文。
+        now = time.time()
+        wait = [w for w in self._workers.values()
+                if (w.report or {}).get("stage") == RP_BLOCKED
+                and now - w.updated_at < 1800]
+        if not run and not queued and not wait:
             return ""
-        lines = [f"【子智能体运行中（{len(run)} 个执行，{len(queued)} 个排队）】"]
+        head = f"【子智能体运行中（{len(run)} 个执行，{len(queued)} 个排队"
+        if wait:
+            head += f"，{len(wait)} 个等你决定"
+        lines = [head + "）】"]
         for w in run[:limit]:
             lines.append(f"🧠 任务「{w.title}」[{w.id}] 执行中")
         for w in queued[:3]:
             lines.append(f"   ⏳（排队中）「{w.title}」[{w.id}]")
+        for w in wait[:3]:
+            q = (w.report or {}).get("question") or (w.report or {}).get("summary") or ""
+            lines.append(f"❓ 任务「{w.title}」[{w.id}] 等你决定：{q[:120]}")
         return "\n".join(lines)
 
     # ---------- 异步并发池执行 ----------
@@ -580,6 +719,9 @@ class SubAgentManager:
                 sys_content += "\n\n【技能说明书（与主智能体相同）】\n" + extras
         except Exception:
             pass
+        boundary = _mandate_boundary_text()
+        if boundary:
+            sys_content += "\n\n" + boundary
         messages = [
             {"role": "system", "content": sys_content},
             {"role": "user", "content": worker.task},
@@ -730,6 +872,10 @@ class SubAgentManager:
         而并发槽位是全局稀缺资源（默认只有 4 个）。
         """
         cache = _get_cache()
+        denied = _blocked_tool(worker, name)
+        if denied:
+            await self._mirror_log(worker, f"⛔ 授权门禁拒绝 {name}")
+            return denied
         if cache is not None:
             hit = cache.get(name, args)
             if hit is not None:
@@ -961,6 +1107,7 @@ class SubAgentManager:
         worker.updated_at = time.time()
         if result:
             worker.result = result[:4000]
+            worker.report = parse_report(worker.result)
         if error:
             worker.error = error[:2000]
             worker.logs.append(f"✗ {error[:200]}")
@@ -974,10 +1121,24 @@ class SubAgentManager:
         if status == ST_DONE:
             body = (result or "").strip()
             summary = body.split("\n")[0][:160] if body else "（无输出）"
-            report = f"任务《{worker.title}》已完成：{summary}"
+            rp = worker.report or {}
+            stage = rp.get("stage") or ""
+            if stage == RP_BLOCKED:
+                report = (f"任务《{worker.title}》卡住了，需要你决定："
+                          f"{rp.get('question') or summary}")
+            elif stage == RP_FAILED:
+                report = f"任务《{worker.title}》没做成：{rp.get('summary') or summary}"
+            elif stage == RP_DROPPED:
+                report = (f"任务《{worker.title}》查明无需动手："
+                          f"{rp.get('summary') or summary}")
+            else:
+                report = f"任务《{worker.title}》已完成：{summary}"
             # 只给首行摘要会导致主智能体「知道完成了，却不知道结论是什么」，
             # 还得回头查一次——把正文一并带上，一次汇报即可转述。
-            if len(body) > len(summary):
+            if stage in (RP_BLOCKED, RP_FAILED, RP_DROPPED):
+                if rp.get("detail"):
+                    report += f"\n{rp['detail']}"
+            elif len(body) > len(summary):
                 report += (f"\n—— 子智能体结论全文（截断至 1500 字；"
                            f"更长内容用 sub_agent_status(worker_id=\"{worker.id}\") 取）——\n"
                            + body[:1500])

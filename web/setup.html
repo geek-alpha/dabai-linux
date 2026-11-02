@@ -105,13 +105,22 @@
   </div>
 
   <script>
-    // 引导页可能从 HTTP 回源端口打开（装证书前唯一的无警告入口），
+    // 引导页可能从普通 HTTP 打开（装证书前唯一的无警告入口），
     // 此时 location.origin 是 http://…:8001，跳过去等于跳到没有 SW 的站点。
-    // 主站地址固定按 https://<host>:8000 拼。
+    // 主站地址按 https://<host>:<本题端口> 拼：端口不再写死 8000——本机实际
+    // 监听 8008（start-dabai.cmd 的 DABAI_PORT），写死会让页内按钮全部跳到空端口。
+    // uid 透传：手机不带 uid 就是一套独立身份桶，看不到电脑上那条会话。
+    var uid = (new URLSearchParams(location.search).get('uid') || '').trim();
+    // 没带参数就用本机身份：/setup 与主站同源同端口，电脑上打开本页能直接读到
+    // 自己那份 localStorage 身份，二维码一扫手机就进了同一个桶。
+    if (!uid) { try { uid = localStorage.getItem('dabai.userId') || ''; } catch (e) {} }
     var secureOrigin = location.protocol === 'https:'
       ? location.origin
-      : 'https://' + location.hostname + ':8000';
+      : 'https://' + location.hostname + ':' + (location.port || '8008');
     var url = secureOrigin + '/';
+    if (uid) url += '?uid=' + encodeURIComponent(uid);
+    var qr = document.querySelector('.qr img');
+    if (qr) qr.src = '/setup-qr.png' + (uid ? '?uid=' + encodeURIComponent(uid) : '');
     document.getElementById('hosturl').textContent = url;
     document.getElementById('openurl').href = url;
     var probe = document.getElementById('probe');

@@ -31,6 +31,7 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # 直连优先；本地代理（127.0.0.1:7890）只在确实监听时才作为兜底尝试。
 # 原实现无条件把代理排进候选链：代理没起时每次失败都要再白等一轮 connect 超时。
 _PROXY_URL = "http://127.0.0.1:7890"
+_DIRECT = {"http": None, "https": None}
 
 # 直连必失败的墙外域名（实测：直连 000 / DNS 投毒）。命中则代理优先，
 # 不再先白等一轮直连超时——这是搜索慢的主因。
@@ -74,13 +75,17 @@ def _proxy_candidates(url: str = "") -> list:
 
     墙外域名代理优先且不兜底直连（直连必失败，兜底只会白等一轮 6s 连接超时）；
     其余直连优先、代理兜底。代理未监听时一律直连，不引入额外超时。
+
+    「直连」必须显式传 {"http": None, "https": None}：requests 收到 proxies=None
+    会退回系统代理（本机是 dev-sidecar 的 31181 MITM），它的根证书 Python 不认，
+    直接抛 CERTIFICATE_VERIFY_FAILED —— 之前所有「直连优先」的请求全挂在这。
     """
     if not _proxy_alive():
-        return [None]
+        return [_DIRECT]
     proxy = {"http": _PROXY_URL, "https": _PROXY_URL}
     if url and _needs_proxy(url):
         return [proxy]
-    return [None, proxy]
+    return [_DIRECT, proxy]
 def _find_chrome() -> str:
     """定位可用的 Chrome/Chromium（跨平台）：环境变量 DABAI_CHROME → 常见路径 → PATH。"""
     env = (os.environ.get("DABAI_CHROME") or "").strip().strip('"')

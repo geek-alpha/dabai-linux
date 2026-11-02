@@ -1,0 +1,11 @@
+{
+  "name": "rea",
+  "title": "REA 逆向工程（看懂别人已发布的应用）",
+  "version": "1.0.0",
+  "description": "REA（Reverse Engineer Anything）经 MCP 接入：静态重建 Electron/JS 应用、扒 ASAR、反编译原生 PE/ELF（需 Ghidra+JDK）、看 APK/固件/抓包/运行时行为。产出带 evidence_id 与 limitations 的可核验 Evidence，而不是猜测。",
+  "author": "dabai",
+  "enabled": true,
+  "disclosure": "on_demand",
+  "prompt": "【技能 REA】要搞清「别人已发布的应用怎么实现的」——扒 Electron/JS 应用、看 ASAR、反编译 exe/dll、分析 APK/固件/抓包、对比两个版本的功能——先 skill_help(\"rea\") 读说明。走 MCP：mcp_connect(server=\"rea\")（207 个工具，启动命令 npx -y rea-agents@6.7.0 mcp，已写进 servers.json）→ mcp_call → 用完 disconnect。本机实测：静态 JS/Electron 分析零依赖可直接用；原生二进制反编译还缺 Ghidra+JDK21（doctor 判 missing_analysis_engine）。参数名照 schema（JS 分析用 input_path，只收目录或 .asar）；大目录会超时，先缩小范围。结论必须带 evidence_id 和 limitations，静态图不等于运行事实。",
+  "tools": []
+}

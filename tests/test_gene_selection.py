@@ -161,14 +161,18 @@ def test_round_reset_advances_holdout(monkeypatch):
 
 
 def test_longterm_block_injects_what_it_logs(monkeypatch):
-    """注入几行就埋几个键——报表的『在场』全靠这个等式，少一个就是假数据。"""
+    """埋过的项目键必须真的出现在注入段里——报表的『在场』全靠这个等式。
+
+    口径按「支线索引」改（2026-10-24）：注入段只留 id+进度，不写 next/log，
+    行数不再等于键数；不变的是「埋点不许撒谎」。
+    """
     got = []
     monkeypatch.setattr(agent, "_gene_touch", lambda pairs: got.append(pairs))
-    block = agent._harness_longterm_block(3)
+    block = agent._harness_longterm_block()
     if not got:
         pytest.skip("无 active 项目，注入段为空")
-    n_lines = sum(1 for l in block.split("\n") if l.startswith("▸ "))
-    assert n_lines == len(got[0]), "注入行数必须等于埋点键数"
+    missing = [k for _kind, k in got[0] if k not in block]
+    assert not missing, f"埋点说有、正文里没有：{missing}"
 
 
 def test_conviction_block_injects_what_it_logs(monkeypatch):

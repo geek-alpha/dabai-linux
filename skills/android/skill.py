@@ -12,8 +12,28 @@ import subprocess
 import time
 from pathlib import Path
 
-ADB = shutil.which("adb") or "adb"
-_SCREEN_DIR = Path("/home/wxf/dabai/data/android")
+_ROOT = Path(__file__).resolve().parents[2]
+# PATH 是进程启动时快照的：装完 platform-tools 不重启也得能用，所以按已知位置找一遍
+_ADB_CANDIDATES = (
+    _ROOT / "tools_android" / "platform-tools" / "adb.exe",
+    _ROOT / "tools_android" / "platform-tools" / "adb",
+    Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk" / "platform-tools" / "adb.exe",
+    Path("C:/platform-tools/adb.exe"),
+)
+
+
+def _resolve_adb() -> str:
+    found = shutil.which("adb")
+    if found:
+        return found
+    for cand in _ADB_CANDIDATES:
+        if cand.is_file():
+            return str(cand)
+    return "adb"
+
+
+ADB = _resolve_adb()
+_SCREEN_DIR = _ROOT / "data" / "android"
 _SCREEN_DIR.mkdir(parents=True, exist_ok=True)
 
 

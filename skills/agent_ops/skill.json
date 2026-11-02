@@ -6,7 +6,7 @@
   "author": "dabai",
   "enabled": true,
   "disclosure": "on_demand",
-  "prompt": "【技能 智能体与技能】★派活铁律：默认用我自己的子智能体 sub_agent_spawn（自带 LLM+工具，可并行多个，不占任务中心名额）——只有用户明确点名 DSH/Codex/OpenCode/DeepSeek Harness 时才用 delegate_agent_task 委派外部智能体，绝不擅自选外部。选人用 profile：调查只读=researcher、写代码=coder、写测试=tester、写文档=writer、不确定=general。多任务并行优先一次发多个 sub_agent_spawn。delegate_agent_task（dsh=DSH 智能体解决复杂任务；codex=攻坚顶级难题；opencode=日常问题；用户点名 DSH 必须选 dsh；所有委派先经任务中心请用户确认；画图与音乐绝不委派；失败过的任务不原样重发）。进展用 list_agent_tasks 查。子智能体的配置（系统提示词/可用技能/工具白名单/模型）用 agent_profile_list/show/create/update/delete，派活时带 profile 指定角色（如 profile=coder，测试任务用 tester、调查用 researcher）。自建/修改/校验/热重载技能用 skill_dev_create/edit/list/read 等；从 GitHub 检索、核查、安全安装技能用 skill_pull_* 工具。",
+  "prompt": "【技能 智能体与技能】★派活铁律：默认用我自己的子智能体 sub_agent_spawn（自带 LLM+工具，可并行多个，不占任务中心名额）——只有用户明确点名 DSH/Codex/OpenCode/DeepSeek Harness 时才用 delegate_agent_task 委派外部智能体，绝不擅自选外部。选人用 profile：调查只读=researcher、写代码=coder、写测试=tester、写文档=writer、不确定=general。多任务并行优先一次发多个 sub_agent_spawn。delegate_agent_task（dsh=DSH 智能体解决复杂任务；codex=攻坚顶级难题；opencode=日常问题；用户点名 DSH 必须选 dsh；所有委派先经任务中心请用户确认；画图与音乐绝不委派；失败过的任务不原样重发）。进展用 list_agent_tasks 查。子智能体的配置（系统提示词/可用技能/工具白名单/模型）用 agent_profile_list/show/create/update/delete，派活时带 profile 指定角色（如 profile=coder，测试任务用 tester、调查用 researcher）。★授权门禁：任务涉及长期项目（long_horizon 项目 id，留空则自动从 task 文本认领）时，只有 auto 强度的项目能派写任务；其余必须带 readonly=true 派只读调研，否则会被门禁直接拒绝并记一条失败。子智能体末行必打 REPORT: <stage> | <结论> | <证据>（ready=做完待验收/blocked=等人决定/failed=没做成/dropped=无需动手），sub_agents_list 与 sub_agent_status 直接列 stage，blocked 的会每轮注入运行状态并带上它要你决定的问题。自建/修改/校验/热重载技能用 skill_dev_create/edit/list/read 等；从 GitHub 检索、核查、安全安装技能用 skill_pull_* 工具。",
   "tools": [
     {
       "type": "function",
@@ -375,6 +375,14 @@
             "profile": {
               "type": "string",
               "description": "可选：用哪个智能体执行（agent_profile_list 可查）。如 coder=核心开发、tester=测试工程师、researcher=调查员、writer=文档写手；留空=全能力通用执行者"
+            },
+            "horizon": {
+              "type": "string",
+              "description": "可选：这个任务归哪个长期项目（long_horizon 项目 id）。留空则从 task 文本里自动认领；项目只有 observe 强度时只能派只读调研，写任务会被授权门禁直接拒绝"
+            },
+            "readonly": {
+              "type": "boolean",
+              "description": "可选：本次只要调研/分析，不改任何东西。项目无 auto 授权时必须传 true，否则会被拒"
             }
           },
           "required": [

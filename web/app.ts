@@ -43,6 +43,7 @@ import init_30_task_big_screen from "./js/ui/30_task_big_screen.ts";
 import init_31_tool_chain from './js/ui/31_tool_chain.ts';
 import init_34_game_fx from './js/ui/34_game_fx.ts';
 import init_ai_autonomy from './js/ai/init-ai-autonomy.ts';
+import init_43_wallpaper from './js/ui/43_wallpaper.ts';
 import init_32_vr_ray from './js/vr/vr-ray.ts';
 import init_32_vr_hud from './js/vr/vr-hud.ts';
 import init_32_vr_ui from './js/vr/vr-ui.ts';
@@ -108,6 +109,7 @@ init_30_task_tree(App);
 init_30_task_big_screen(App);
 init_31_tool_chain(App);
 init_34_game_fx(App);
+init_43_wallpaper(App);
 init_ai_autonomy(App);
 // VR 射线锁定仲裁最先 init：后面每块 VR 面板都要在 init 时把命中口径注册进来
 init_32_vr_ray(App);

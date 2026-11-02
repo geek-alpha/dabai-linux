@@ -340,16 +340,44 @@ CONTEXT_READ_TOOL = {
         "description": ("按需读取跨会话状态段的全文（system prompt 里只有一行摘要）："
                         "long_horizon=长期事业台账（可带项目 id）、lessons=经验库索引"
                         "（可带序号或 hash 前缀取单条全文）、conviction=信条与拒绝、"
-                        "peer=联邦未读来信。要引用某段的具体判据、命令或接力棒前先读它。"),
+                        "peer=联邦未读来信、project=项目档案（\"<id>\" 给目录、"
+                        "\"<id>#facts\" 给单节（facts/decisions/pitfalls/focus/probed/context）、"
+                        "\"<id>#all\" 给全文；不带则列全部）。"
+                        "要引用某段的具体判据、命令或接力棒前先读它。"),
         "parameters": {
             "type": "object",
             "properties": {
                 "name": {"type": "string",
-                         "description": "状态段名：long_horizon / lessons / conviction / peer"},
+                         "description": "状态段名：long_horizon / lessons / conviction / peer / project"},
                 "key": {"type": "string",
-                        "description": "可选：单条定位（long_horizon 传项目 id，lessons 传序号或 hash 前缀）"},
+                        "description": "可选：单条定位（long_horizon/project 传项目 id，"
+                                       "lessons 传序号或 hash 前缀）"},
             },
             "required": ["name"],
+        },
+    },
+}
+
+# 内置 project_session 工具：进不进项目由大白自己决定（harness/project_session.py）
+PROJECT_SESSION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "project_session",
+        "description": ("项目会话开关：enter=进入某项目的专职工程师态（之后每轮带该项目的目录层"
+                        "与纪律，正文按节取 context_read(\"project\",\"<id>#facts\")，不整份压上下文）；"
+                        "exit=退出，回到不加载项目上下文的轻量助手；"
+                        "list=看有哪些项目档案；status=当前在不在项目里。"
+                        "主人提到要动某个项目、或要在这上面下狠功夫时自己 enter，别等他说。"),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["enter", "exit", "list", "status"],
+                           "description": "enter=进入项目 / exit=退出项目 / list=列出档案 / status=当前状态"},
+                "project": {"type": "string",
+                            "description": "enter 时的项目 id；留空则按当前工作区猜"},
+            },
+            "required": ["action"],
         },
     },
 }
@@ -649,6 +677,8 @@ class Harness:
             tools.append(SKILL_HELP_TOOL)
         if "context_read" not in names:
             tools.append(CONTEXT_READ_TOOL)
+        if "project_session" not in names:
+            tools.append(PROJECT_SESSION_TOOL)
         return tools
 
     def skill_tool_specs(self, skill_name: str) -> list:
@@ -701,6 +731,11 @@ class Harness:
 
             return _self_state.read(str(arguments.get("name") or ""),
                                     str(arguments.get("key") or "")), "harness"
+        if tool_name == "project_session":
+            from harness import project_session as _ps
+
+            return _ps.handle(str(arguments.get("action") or ""),
+                              str(arguments.get("project") or "")), "harness"
         owner = self.tool_owner(tool_name)
         if owner is None:
             return None, ""

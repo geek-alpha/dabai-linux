@@ -6,7 +6,7 @@
   "author": "dabai",
   "enabled": true,
   "disclosure": "on_demand",
-  "prompt": "【技能 任务与执行】多步骤长任务用 harness_flow_plan 规划（autostart=true 直接开跑）或 harness_flow_submit 提交后台执行（断点续跑）；批量并行用 harness_batch_submit；进度用 harness_task_status/list 查询，危险步骤用 harness_task_confirm 批准。TODO 清单（**用户**的待办）用 todo_create/plan/list/get/update/subtask/remind/delete；**你自己干活**的步骤清单用 plan_update（整份提交，工具层强制：同时只 1 个 in_progress、跳级要带 explanation）/ plan_show / plan_clear / plan_history；要「先想清楚再动手」时用 plan_mode（action=enter）进入只规划模式：改动型工具被闸门拒绝、只读探索放行，收尾交 <proposed_plan>，exit 才恢复可执行（默认 2 小时超时自动退出，不会永久只读）；中途范围变了（拆分/合并/重排）要先 plan_update 再继续干活，别让清单过期，也不许事后一次性批量补完；定时任务用 sched_add/list/run_now/toggle/remove。",
+  "prompt": "【技能 任务与执行】多步骤长任务用 harness_flow_plan 规划（autostart=true 直接开跑）或 harness_flow_submit 提交后台执行（断点续跑）；批量并行用 harness_batch_submit；进度用 harness_task_status/list 查询，危险步骤用 harness_task_confirm 批准。TODO 清单（**用户**的待办）用 todo_create/plan/list/get/update/subtask/remind/delete；**你自己干活**的步骤清单用 plan_update（整份提交，工具层强制：同时只 1 个 in_progress、跳级要带 explanation）/ plan_show / plan_clear / plan_history；**一次交付的账本**用 task_open（目标+验收判据）/ task_step（推进步骤、给判据挂证据、记未决）/ task_read（按需拉细节，每轮只注入 300 字头部）/ task_close（缺证据拒关，force 才强行关闭）——plan 是轮级的，task 是交付级的，跨会话都在；要「先想清楚再动手」时用 plan_mode（action=enter）进入只规划模式：改动型工具被闸门拒绝、只读探索放行，收尾交 <proposed_plan>，exit 才恢复可执行（默认 2 小时超时自动退出，不会永久只读）；中途范围变了（拆分/合并/重排）要先 plan_update 再继续干活，别让清单过期，也不许事后一次性批量补完；定时任务用 sched_add/list/run_now/toggle/remove。",
   "tools": [
     {
       "type": "function",
@@ -776,6 +776,160 @@
           "required": [
             "action"
           ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "task_open",
+        "description": "开一个任务执行上下文（跨会话的交付账本）：写下目标 + 逐条可验证的验收判据，可选给首版步骤。一次交付（改一个模块/做完一个功能/查清一个问题）开工前调它；之后每轮只看得到 300 字以内的头部摘要，细节用 task_read 拉。与 plan_update 的分工：plan 是轮级步骤清单，task 是交付级账本（带验收判据与证据，收单要验证据）。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "goal": {
+              "type": "string",
+              "description": "这次交付要达成什么（一句话，可验收）"
+            },
+            "title": {
+              "type": "string",
+              "description": "任务短标题（省略则取 goal 前 40 字）"
+            },
+            "acceptance": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "验收判据：逐条能被证据证明的完成标准，如 [\"导出 CSV 含 42 个 SKU 真实报价\", \"pytest 全绿\"]。必填——没有判据就没法验收"
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "首版步骤（可选，3~8 步）；之后用 task_step 推进"
+            },
+            "questions": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "开工时已知的未决问题（可选）"
+            }
+          },
+          "required": [
+            "goal",
+            "acceptance"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "task_step",
+        "description": "推进任务：改步骤状态 / 给验收判据挂证据 / 记未决问题 / 写日志。给 index+status 推进某步（同时只能 1 步 in_progress），accept=N+evidence 给第 N 条判据取证，question 记未决，note 写日志，steps 整份替换步骤。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "任务 id（省略=当前活动任务）"
+            },
+            "index": {
+              "type": "integer",
+              "description": "步骤序号（1-based）"
+            },
+            "step": {
+              "type": "string",
+              "description": "按步骤文本片段定位（与 index 二选一）"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "in_progress",
+                "completed"
+              ],
+              "description": "该步新状态"
+            },
+            "evidence": {
+              "type": "string",
+              "description": "证据：文件:行号 / 命令输出 / 测试结果——可核查的事实，不是「已完成」。多次调用累积"
+            },
+            "accept": {
+              "type": "integer",
+              "description": "验收判据序号（1-based），与 evidence 一起用，给该条判据取证"
+            },
+            "question": {
+              "type": "string",
+              "description": "记一条未决问题"
+            },
+            "note": {
+              "type": "string",
+              "description": "写一条日志"
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              },
+              "description": "整份替换步骤：[{step, status}]（可选）"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "task_read",
+        "description": "按需拉任务细节（每轮只注入 300 字头部摘要，细节靠这里）：head=概览（默认）/ goal / steps / acceptance / spill=落盘的工具结果原文清单 / log / all。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "任务 id（省略=当前活动任务）"
+            },
+            "section": {
+              "type": "string",
+              "enum": [
+                "head",
+                "goal",
+                "steps",
+                "acceptance",
+                "spill",
+                "log",
+                "all"
+              ],
+              "description": "要看哪一段，默认 head"
+            },
+            "n": {
+              "type": "integer",
+              "description": "log 段返回最近几条，默认 20"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "task_close",
+        "description": "收单闸门：逐条校验验收判据是否有证据、步骤是否走完，缺就拒关并列出缺口。真放弃这项任务时才用 force=true（留痕，审计能区分「验收通过」和「强行关闭」）。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "任务 id（省略=当前活动任务）"
+            },
+            "force": {
+              "type": "boolean",
+              "description": "true=缺口没补也强行关闭（留痕）；默认 false"
+            }
+          }
         }
       }
     }

@@ -31,6 +31,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -418,11 +419,58 @@ class SkillRegistry:
                 if p:
                     parts.append(p)
         if on_demand_names:
+            # 只列技能名时模型判断不了"这活该不该用某个技能"，只能凭已有工具硬干。
+            # 每个未激活技能附一句触发判据（取自 description 首个短句，压到 30 字内），
+            # 让"扫清单→命中触发→skill_help"成为可执行动作。
+            items = []
+            for name in sorted(on_demand_names):
+                hint = self._trigger_hint(self._loaded.get(name) or {})
+                items.append(f"{name}（{hint}）" if hint else name)
             parts.append(
-                "【可按需加载的技能】" + ", ".join(sorted(on_demand_names)) +
-                "。如需使用其中某个技能，请调用 skill_help(\"技能名\") 按需加载其工具与说明。"
+                "【可按需加载的技能】动手前先扫一遍这份清单，命中触发场景就先 "
+                "skill_help(\"技能名\") 加载其工具与说明；不确定该用哪个也先看说明书。\n"
+                + "、".join(items)
             )
         return "\n\n".join(parts)
+
+    @staticmethod
+    def _trigger_hint(entry: dict) -> str:
+        """从技能 description/title 提炼一句触发判据（≤26 字，不在括号中间截断）。
+
+        description 是作者写的动作级描述（"改代码/查代码时用…"），比 title 更能告诉模型
+        "什么时候该加载它"；description 被 HTML/换行污染或过短时退回 title。
+        """
+        info = entry.get("info") or {}
+        desc = re.sub(r"<[^>]+>|\s+", " ", (info.get("description") or "")).strip()
+        title = re.sub(r"<[^>]+>|\s+", " ", (info.get("title") or "")).strip()
+        # HTML 碎片（有的技能 description 直接是标签残渣）当没有
+        if len(desc) < 6 or re.search(r"[<>=]|\b(align|href|src|p align)\b", desc, re.I):
+            txt = title
+        else:
+            txt = desc
+        if not txt:
+            return ""
+        # 只在句末切（切完至少留 12 字，否则交给下面的长度截断）
+        for sep in ("。", "；", ";", ". "):
+            idx = txt.find(sep)
+            if 12 <= idx <= 40:
+                txt = txt[:idx]
+                break
+        if len(txt) > 26:
+            cut = txt[:26]
+            for soft in ("、", "，", ",", "：", "/", " "):
+                p = cut.rfind(soft)
+                if p >= 12:
+                    cut = cut[:p]
+                    break
+            for op, cl in (("（", "）"), ("(", ")"), ("【", "】")):
+                if cut.count(op) > cut.count(cl) and cut.rfind(op) >= 8:
+                    cut = cut[:cut.rfind(op)]
+            txt = cut.rstrip("（(【、,，:：/ ") + "…"
+        # 判据等于技能名时括号里没有新信息，不如不加
+        if txt.strip().lower() == str(info.get("name", "")).strip().lower():
+            return ""
+        return txt
 
     def help_text(self, name: str) -> Optional[str]:
         """返回技能的完整使用说明书（skill_help 工具的数据源）。

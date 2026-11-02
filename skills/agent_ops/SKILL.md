@@ -15,6 +15,7 @@
 - `sub_agent_spawn(task, title?, note?, profile?)` 下发一个后台子智能体（LLM+工具自主执行，做完自动汇报）——**默认就用它**，多任务同轮发多个即并行
 - `sub_agents_list(all?)` 查行踪：默认只列在跑的，`all=true` 列最近全部（含已完成/失败/已取消，带 worker_id）
 - `sub_agent_status(worker_id)` 看单个的进度日志 + 结果 + 错误（已结束的也能查）
+- 反馈带交付阶段：子智能体末行固定打 `REPORT: <stage> | <一句结论> | <证据>`，stage ∈ `ready`（做完待验收）/`blocked`（卡在只有人能定的问题上，第一段就是那个问题）/`failed`（没做成）/`dropped`（查明无需动手）。list/status 直接列 stage；`blocked` 的会每轮注入运行状态（30 分钟内），所以「它在等你决定」不会漏看
 - `sub_agent_cancel(worker_id, reason?)` 收回
 
 ### 二、外部智能体（⚠ 仅用户点名时用）

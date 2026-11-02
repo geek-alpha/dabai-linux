@@ -18,6 +18,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+import difflib
 import re
 
 import task_registry  # 后台任务强引用登记（防 fire-and-forget 协程被 GC 静默回收）
@@ -49,6 +50,13 @@ RECALL_MAX_CHARS = 800
 # 相关回忆注入的最大估算 token（与 recall_max_chars 取更小者）
 RECALL_MAX_TOKENS = 200
 
+# 召回时间衰减的分层半衰期。
+# 长期事实（身份/偏好/在做的项目）不按对话新鲜度衰减：14 天半衰期会让「用户经营多个
+# 闲鱼账号」这类事实一个月后的得分只剩 0.04，被下限切掉——这正是「该记的不记」的主因。
+# 衰减只属于「当时的对话」（摘要/消息）和瞬时任务状态。
+MEMORY_FACT_HALF_LIFE_DAYS = 365.0
+MEMORY_TRANSIENT_HALF_LIFE_DAYS = 5.0
+
 # 侧任务（摘要生成 / 记忆提取）可选独立链路：空 = 跟随主模型（默认，行为与旧版一致）。
 # 摘要每 10 条消息一次、记忆提取每轮一次，都是高频低价值调用，允许走更便宜的模型；
 # 主对话链路不受影响。实际生效值由 agent 从 settings.json 的 memory 段读取后注入。
@@ -66,6 +74,21 @@ MEMORY_BLOCK_RATIO = 0.35
 # （摘要与长期记忆保留，检索不依赖已归档消息）。默认关闭，避免误删用户数据。
 ARCHIVE_KEEP_DAYS = 0
 ARCHIVE_MIN_INTERVAL_SEC = 6 * 3600
+# 召回打分：命中必须有下限，否则任意两个字的公共片段（“这个/帮我/可以”）都能把
+# 一条无关记忆送进上下文——这就是“不该记的突然提起”。
+# 绝对下限 + 相对下限：低于最佳项这个比例的一律丢（泛词命中的分数都很低，会被一刀切掉）。
+RECALL_MIN_SCORE = 0.16
+RECALL_RELATIVE_CUTOFF = 0.55
+# 泛词表：2-gram 切出来的虚词、指代词、请求动词。它们命中不算相关（中文 2-gram 分词
+# 无法靠长度区分词性，只能显式列出来）。改动前先想：这个词能不能单独指代一个话题。
+_RECALL_STOP_TOKENS = frozenset("""
+这个 那个 哪些 什么 怎么 怎样 我们 你们 他们 自己 就是 不是 可以 一个 现在
+没有 还是 或者 因为 所以 但是 已经 这样 那样 起来 一下 时候 东西 问题 事情
+帮我 给我 你能 我要 你是 真的 非常 应该 需要 知道 看看 觉得 我的 你的 他的
+好的 行吧 然后 其实 如果 虽然 应该 一次 直接 总是 不要 不用 改成 搞定 弄好
+东西 里面 上面 下面 以前 之后 之前 现在 多少 几个 是否 一样 一直 有点 比较
+""".split())
+
 # 长期记忆淘汰：超过 memory_evict_days 天、且按时间衰减后 importance 低于阈值、
 # 且长时间未被访问的记忆会被删除（仅当前命名空间；摘要与近期记忆不受影响）。
 MEMORY_EVICT_DAYS = 180
@@ -96,6 +119,16 @@ _CATEGORY_KEYWORDS = {
     "计划": ("计划", "打算", "准备", "决定", "约定", "约好", "周末", "明天", "下周", "下个月",
              "放假", "旅行", "旅游", "去", "学", "考", "报名", "安排"),
 }
+
+# 用户对我提出的行为要求（「以后别问我」「每次先跑测试」）。这类漏记一次就会被重复纠正，
+# 不能押在 LLM 当轮抽不抽得到，必须正则兜底。
+_DIRECTIVE_RE = re.compile(
+    r"(?:以后|今后|下次|每次|从今)[^。！？\n]{0,50}?(?:别|不要|不用|要|请|按|记得|注意)"
+    r"|(?:别|不要)(?:总是|老是|再|一直|每次都)"
+    r"|(?:记住|记一下|你要记得)[^。！？\n]{0,50}"
+)
+# 工作方式/纠正类记忆：比一般偏好更该长期生效
+DIRECTIVE_IMPORTANCE = 0.9
 
 # ==================== 分层记忆上下文打包（token 预算） ====================
 # 目标：短期窗口（最近 N 轮）+ 长期摘要 + 长期关键信息 + 检索召回，
@@ -288,6 +321,22 @@ _MEMORY_NOISE = {
     "无", "暂无", "同上", "没有", "无信息", "无新内容", "无新信息",
     "没有新内容", "没有新信息", "没有透露", "未透露", "无。", "暂无。",
 }
+
+
+# 一次性任务状态（「正在刷固件」「在调试…」）：几小时内就过期，几天后提起来只剩突兀。
+# 只认「瞬时动作的进行时」——「在做 XX 项目」「在开发 XX 框架」是持续事实，不能碰。
+# 第一步就错在这里：把长期事业当成瞬时状态降权，比不降权更伤。
+_TRANSIENT_RE = re.compile(
+    r"正在(?:尝试|接|刷|调试|测试|排查|验证|部署|重启|安装|编译|烧录|跑|连|等|下载|上传)"
+    r"|(?:在|正)(?:调试|排查|验证|部署|刷|重启|安装|编译|烧录)(?:着)?(?:一个|个|固件|设备|系统|代码|程序)?"
+    r"|(?:调试|排查|验证|部署|编译|烧录)中"
+)
+TRANSIENT_IMPORTANCE = 0.35
+
+
+def _is_transient_memory(text: str) -> bool:
+    """是否为「当前任务进行时」而非长期事实。"""
+    return bool(_TRANSIENT_RE.search(text or ""))
 
 
 def _is_memory_noise(text: str) -> bool:
@@ -543,8 +592,16 @@ def _spill_tool_text(text: str, tool_name: str = "") -> str:
     if _POINTER_MARK in text or _is_readback_text(text):
         return ""
     try:
-        _TOOL_SPILL_DIR.mkdir(parents=True, exist_ok=True)
-        path = _TOOL_SPILL_DIR / f"{hashlib.sha1(text.encode('utf-8', 'ignore')).hexdigest()[:10]}.txt"
+        # 有活动任务时归到该任务的 spill 子目录：一个任务的原文件是一处，收单能整份核对；
+        # 没有任务就仍落全局目录（旧行为）。归属失败一律降级，绝不影响落盘本身。
+        try:
+            from harness.task_context import spill_home as _spill_home
+            _home, _tid = _spill_home(_TOOL_SPILL_DIR)
+        except Exception:
+            _home, _tid = str(_TOOL_SPILL_DIR), None
+        home = Path(_home)
+        home.mkdir(parents=True, exist_ok=True)
+        path = home / f"{hashlib.sha1(text.encode('utf-8', 'ignore')).hexdigest()[:10]}.txt"
         if not path.exists():
             path.write_text(text, encoding='utf-8')
             _spill_index_append({
@@ -552,9 +609,19 @@ def _spill_tool_text(text: str, tool_name: str = "") -> str:
                 'file': path.name,
                 'chars': len(text),
                 'tool': tool_name or '',
+                'task': _tid or '',
                 'preview': " ".join(text[:_TOOL_SPILL_PREVIEW_CHARS].split()),
             })
-            _prune_tool_spill()
+            # 剪枝只管全局目录：任务目录里的原文是那笔交付的证据，不参与全局淘汰
+            if _tid is None:
+                _prune_tool_spill()
+            else:
+                try:
+                    from harness.task_context import note_spill as _note_spill
+                    _note_spill(str(path), tool_name or "", len(text),
+                                " ".join(text[:_TOOL_SPILL_PREVIEW_CHARS].split()), _tid)
+                except Exception:
+                    pass
         return str(path)
     except Exception:
         return ""
@@ -942,6 +1009,66 @@ def _pack_one_round(rnd: list, cap: int, budget_tokens: int,
     return packed, used
 
 
+def _recall_score(tokens: set, q_content: set, q_denom: int,
+                 created_at: float = 0.0, now: float = 0.0,
+                 half_life_days: float = None) -> float:
+    """召回相关度打分（纯函数，可单测）。
+
+    tokens 必须已扣除泛词（命中虚词不算相关），否则「这个/帮我」就能把无关记忆带回来。
+    时间衰减用写入时间而非访问时间：访问时间会被注入本身刷新，越常被提的越占便宜，
+    那会助长重复提及而不是抑制它。
+    half_life_days 分层：长期事实用长半衰期（几乎不衰减），对话摘要/消息用短半衰期。
+    """
+    if not tokens or not q_content:
+        return 0.0
+    inter = len(tokens & q_content)
+    if inter == 0:
+        return 0.0
+    score = inter / (q_denom + 2)
+    hl = RECALL_RECENCY_HALF_LIFE_DAYS if half_life_days is None else half_life_days
+    if created_at and now and hl > 0:
+        days = max(0.0, (now - float(created_at)) / 86400.0)
+        score *= 0.5 ** (days / hl)
+    return score
+
+
+def _recall_cutoff(results: list, limit: int) -> list:
+    """排序后用「绝对下限 + 相对下限」切掉弱相关项。
+
+    宁可不提，也别把不相干的东西摆到眼前——漏提只是少一点帮助，乱提是干扰判断。
+    """
+    if not results:
+        return []
+    results.sort(key=lambda x: x["score"], reverse=True)
+    floor = max(RECALL_MIN_SCORE, results[0]["score"] * RECALL_RELATIVE_CUTOFF)
+    return [r for r in results if r["score"] >= floor][:limit]
+
+
+def _recall_near_dup(a: str, b: str, threshold: float = 0.65) -> bool:
+    """两条召回文本是不是在说同一件事（短的一方被长的一方覆盖的字符比例 ≥ threshold）。
+
+    抽取是按轮跑的，同一事实会反复存成不同句子（「有油管汉化项目」「在做油管（YouTube）
+    汉化项目」「在参与油管汉化项目」）——一边是另一边的啰嗦版，全塞进上下文就是
+    「不该记的突然提起」。
+    用字符级公共片段而非词集合：中文 2-gram 分词会把「管汉」「户有」这种跨词碎片算进去，
+    长短句一比就把真词的相似度稀释掉了（油管那组词集合只到 0.57，字符覆盖 0.89）。
+    少于 8 字的短句不参与判定：本来就短，判重只会误吞。
+    阈值 0.65 是实测卡出来的：同一事实的不同说法在 0.69~0.85，不同事实（闲鱼矩阵经营/
+    风控测试/xianyu-auto-reply）全在 0.5 以下，中间留了余量。
+    """
+    a = (a or "").strip()
+    b = (b or "").strip()
+    if not a or not b:
+        return False
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) < 8:
+        return False
+    sm = difflib.SequenceMatcher(None, short, long_, autojunk=False)
+    covered = sum(block.size for block in sm.get_matching_blocks())
+    return covered / len(short) >= threshold
+
+
+
 def _format_recall_lines(items: list, max_chars: int, token_budget: int = 0) -> tuple:
     """把召回项格式化为「- [来源] 文本」行，受字符上限与 token 预算双重约束。
 
@@ -954,11 +1081,16 @@ def _format_recall_lines(items: list, max_chars: int, token_budget: int = 0) -> 
         (lines, items_count)
     """
     seen, lines, used_chars, used_tokens = set(), [], 0, 0
+    kept_texts = []
     for it in items:
         text = (it.get('text') or '').strip().replace('\n', ' ')
         if not text or text in seen:
             continue
         seen.add(text)
+        # 近似重复只留分最高的一条（items 已按分排序）：同一件事提三遍比不提更噪音
+        if any(_recall_near_dup(text, k) for k in kept_texts):
+            continue
+        kept_texts.append(text)
         tag = {"memory": '长期记忆', "summary": '历史摘要', "message": '此前对话'}.get(it.get('kind'), '记忆')
         line = f'- [{tag}] {text[:80]}'
         t = estimate_tokens(line)
@@ -2422,6 +2554,9 @@ class ChatMemory:
         memory_text = _clean_think_markers(memory_text)
         if _is_memory_noise(memory_text):
             return
+        if _is_transient_memory(memory_text):
+            # 不丢（以后可能需要追溯），但降到挤不进常驻块、优先被淘汰的权重
+            importance = min(importance, TRANSIENT_IMPORTANCE)
         category = category or self.infer_category(memory_text)
 
         @_with_db_lock
@@ -2490,12 +2625,34 @@ class ChatMemory:
     async def extract_and_save_memories(self, user_message: str, ai_response: str):
         """从对话中提取用户偏好/信息并保存为长期记忆。
 
-        优先使用 LLM 智能提取，降级为简单关键词匹配。
+        优先使用 LLM 智能提取，降级为简单关键词匹配；用户对我的行为要求走确定性兜底。
         """
+        await self._directive_extract_memories(user_message)
         if self._llm_client and self._llm_model:
             await self._llm_extract_memories(user_message, ai_response)
         else:
             self._keyword_extract_memories(user_message, ai_response)
+
+    async def _directive_extract_memories(self, user_message: str) -> None:
+        """确定性提取用户对我的行为要求（不依赖 LLM、不受提取提示词范围限制）。
+
+        LLM 只抽「关于用户本人的信息」，我自己的工作方式要求不在它视野里，
+        于是下轮又得被纠正一遍。这类要求只能正则兜底，代价一次写库。
+        """
+        if not user_message:
+            return
+        try:
+            seen = set()
+            for m in _DIRECTIVE_RE.finditer(user_message):
+                snippet = user_message[m.start():m.start() + 60].split("\n")[0].strip()
+                if len(snippet) < 6 or snippet in seen:
+                    continue
+                seen.add(snippet)
+                await self.save_user_memory(snippet, importance=DIRECTIVE_IMPORTANCE,
+                                            category="工作方式")
+                logger.info(f"提取工作方式记忆: {snippet}")
+        except Exception as e:
+            logger.warning(f"工作方式提取失败（忽略）: {e}")
 
     async def _llm_extract_memories(self, user_message: str, ai_response: str):
         """使用 LLM 智能提取用户记忆点。
@@ -2513,6 +2670,9 @@ class ChatMemory:
             f'3. AI 的愿望、感受、行动不是用户的信息（例如"我想和你一起探索"是 AI 的想法，不提取）。\n'
             f'4. 虚构场景、游戏剧情、比喻修辞、AI 编造的环境描写一律不提取。\n'
             f'5. 若用户没有透露任何个人信息，只回复"无"。\n\n'
+            f'【第二类：用户对我的要求】另外还要提取用户对我工作方式提出的明确要求或纠正'
+            f'（例如"以后别问我"、"每次改完都要验证"、"不要用那个工具"）。'
+            f'这类必须保留用户原话的限制语气，不要改写。\n\n'
             f'【对话】\n'
             f'用户: {user_message[:500]}\n'
             f'AI: {ai_response[:300]}\n\n'
@@ -2538,7 +2698,12 @@ class ChatMemory:
                     line = line.strip()
                     line = _clean_think_markers(line)
                     if line and len(line) > 2 and not _is_memory_noise(line):
-                        await self.save_user_memory(line, importance=0.7)
+                        # 命中行为要求结构的提到高权重，否则下轮还会被纠正一次
+                        directive = bool(_DIRECTIVE_RE.search(line))
+                        await self.save_user_memory(
+                            line,
+                            importance=DIRECTIVE_IMPORTANCE if directive else 0.7,
+                            category="工作方式" if directive else None)
                         logger.info(f"LLM 提取用户记忆({ChatMemory.infer_category(line)}): {line}")
         except Exception as e:
             logger.warning(f"LLM 记忆提取失败，降级为关键词提取: {e}")
@@ -2678,29 +2843,29 @@ class ChatMemory:
         def _do():
             conn = _get_db()
             results = []
+            now = time.time()
+            # 只有内容词算命中：泛词命中不给分（否则「这个/帮我」就能带回一条无关记忆）
+            q_content = q_tokens - _RECALL_STOP_TOKENS
+            q_denom = len(q_content) + 2
 
-            def _score(text: str) -> float:
+            def _score(text: str, created_at: float = 0.0, half_life: float = None) -> float:
                 if not text:
                     return 0.0
-                t = self._tokenize(text)
-                if not t:
-                    return 0.0
-                inter = len(t & q_tokens)
-                if inter == 0:
-                    return 0.0
-                # 相关度 = 命中 token 数 / 查询 token 数（覆盖率），弱惩罚长文本
-                cov = inter / (len(q_tokens) + 2)
-                return cov
+                return _recall_score(self._tokenize(text) - _RECALL_STOP_TOKENS,
+                                     q_content, q_denom, created_at, now, half_life)
 
             # 1) 长期用户记忆（importance 加权）
             try:
                 rows = conn.execute(
-                    "SELECT memory_text, importance, category FROM user_memories "
+                    "SELECT memory_text, importance, category, created_at FROM user_memories "
                     "WHERE user_id=? AND namespace=? ORDER BY importance DESC, id DESC LIMIT 100",
                     (self.user_id, self.namespace),
                 ).fetchall()
                 for r in rows:
-                    base = _score(r["memory_text"])
+                    # 长期事实不按对话新鲜度衰减；瞬时任务状态反而过期得更快
+                    hl = (MEMORY_TRANSIENT_HALF_LIFE_DAYS if _is_transient_memory(r["memory_text"])
+                          else MEMORY_FACT_HALF_LIFE_DAYS)
+                    base = _score(r["memory_text"], r["created_at"], hl)
                     if base > 0:
                         score = base * (0.6 + 0.4 * float(r["importance"] or 0.5))
                         results.append({"kind": "memory", "text": r["memory_text"],
@@ -2720,7 +2885,7 @@ class ChatMemory:
                         (self.user_id, self.namespace),
                     ).fetchall()
                     for r in srows:
-                        base = _score(r["summary_text"])
+                        base = _score(r["summary_text"], r["created_at"])
                         if base > 0:
                             results.append({"kind": "summary", "text": r["summary_text"],
                                             "score": base * 0.85, "category": "其他"})
@@ -2728,12 +2893,15 @@ class ChatMemory:
                     pass
 
             # 3) 近期对话消息（主动回忆最近说过的话；排除环境交互 auto）
+            # 只取 user 轮：工具轮/命令输出是执行痕迹，不是“回忆”，拿它当回忆只会在
+            # 任何话题上冒出一堆 $ cd ... （实测它会排在真记忆前面）
             if include_messages:
                 try:
                     mrows = conn.execute(
-                        "SELECT m.role, m.content FROM messages m "
+                        "SELECT m.role, m.content, m.created_at FROM messages m "
                         "JOIN sessions se ON m.session_id = se.id "
                         "WHERE se.user_id=? AND se.namespace=? AND m.source != 'auto' "
+                        "AND m.role='user' "
                         "ORDER BY m.created_at DESC LIMIT 200",
                         (self.user_id, self.namespace),
                     ).fetchall()
@@ -2742,7 +2910,9 @@ class ChatMemory:
                         text = (r["content"] or "").strip()
                         if not text or text in seen:
                             continue
-                        base = _score(text)
+                        if _SUMMARY_NOISE_RE.match(text):
+                            continue
+                        base = _score(text, r["created_at"])
                         if base > 0:
                             seen.add(text)
                             results.append({"kind": "message", "text": text,
@@ -2751,8 +2921,7 @@ class ChatMemory:
                     pass
 
             conn.close()
-            results.sort(key=lambda x: x["score"], reverse=True)
-            return results[:limit]
+            return _recall_cutoff(results, limit)
 
         try:
             return await asyncio.to_thread(_do)

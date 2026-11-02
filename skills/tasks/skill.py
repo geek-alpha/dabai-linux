@@ -33,6 +33,28 @@ import plan_impl  # noqa: E402
 import plan_mode_impl  # noqa: E402
 
 
+def _tc():
+    """任务执行上下文（L2 交付账本的实现）——延迟导入，技能加载失败不影响其他工具。"""
+    from harness import task_context
+    return task_context
+
+
+def task_open(args):
+    return _tc()._do_open(args)
+
+
+def task_step(args):
+    return _tc()._do_step(args)
+
+
+def task_read(args):
+    return _tc()._do_read(args)
+
+
+def task_close(args):
+    return _tc()._do_close(args)
+
+
 def on_load(ctx):
     """技能加载时启动 todo 提醒调度线程（幂等）。"""
     try:
@@ -340,6 +362,11 @@ HANDLERS = {
     "plan_clear": plan_impl._do_clear,
     "plan_history": plan_impl._do_history,
     "plan_mode": plan_mode_impl._do_plan_mode,
+    # ---- 任务执行上下文（交付级账本，跨会话）----
+    "task_open": task_open,
+    "task_step": task_step,
+    "task_read": task_read,
+    "task_close": task_close,
     # ---- 合并自原 scheduler 技能（5 个定时任务工具）----
     "sched_add": sched_impl.sched_add,
     "sched_list": sched_impl.sched_list,
