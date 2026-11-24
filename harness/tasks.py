@@ -55,6 +55,10 @@ DEFAULT_CFG = {
     "queues": {                       # 队列名 → {workers, min_interval}
         "default": {"workers": 4, "min_interval": 0.0},
         "flows": {"workers": 4, "min_interval": 0.0},
+        # 流程里的 llm 步骤单独一队：等网络既不占 CPU 也不占磁盘，和 tool 挤同一
+        # 道闸门时，一个 0.05s 的 tool 步骤会被几个长 llm 步骤堵在后面（实测堵到
+        # 1.01s 才开跑）。分开后总线（长 llm）不再堵死支线（快 tool）。
+        "flows_llm": {"workers": 10, "min_interval": 0.0},
         "batch": {"workers": 6, "min_interval": 0.0},
     },
     "default_timeout": 600.0,         # 单个叶子动作默认超时（秒）
@@ -72,6 +76,7 @@ DEFAULT_CFG = {
     "history_cap": 300,               # 内存中保留的终态任务条数
     "journal_cap": 150,               # 落盘保留的 durable 任务条数
     "template_result_max": 4000,      # {{id.result}} 注入下游步骤时的截断长度
+    "llm_queue": "flows_llm",         # 流程内 llm 步骤的队列；置空 = 与 tool 同队（旧行为）
 }
 
 TEMPLATE_RE = None  # 懒加载 compiled 正则（{{stepid.result}}）
@@ -1422,8 +1427,12 @@ class TaskSystem:
         elif step["action"] == "handler":
             act.update(name=step["handler"],
                        args=self._resolve_templates(step.get("args") or {}, job))
+        queue = job.queue
+        # llm 步骤是 IO 等待型（全程在等网络），不该占着 tool 步骤需要的资源槽位
+        if step["action"] == "llm":
+            queue = str(self._cfg.get("llm_queue") or "") or job.queue
         child = self._new_task(
-            "step", f"{job.name}·{sid}", act, queue=job.queue, priority=job.priority,
+            "step", f"{job.name}·{sid}", act, queue=queue, priority=job.priority,
             timeout=float(step["timeout"]) if step.get("timeout") else None,
             max_attempts=int(step["max_attempts"]) if step.get("max_attempts")
             else int(job.action.get("step_max_attempts") or 2),
