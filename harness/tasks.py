@@ -72,6 +72,11 @@ DEFAULT_CFG = {
     "history_cap": 300,               # 内存中保留的终态任务条数
     "journal_cap": 150,               # 落盘保留的 durable 任务条数
     "template_result_max": 4000,      # {{id.result}} 注入下游步骤时的截断长度
+    "flow_ledger": True,             # 流程台账：每步从环境返回中提炼的事实外置保存，不再把原始结果堆进上下文
+    "ledger_cap": 80,                # 台账最多保留条数（超出丢最旧）
+    "ledger_fact_max": 160,          # 单条事实截断长度
+    "ledger_ctx_max": 24,            # 注入 llm 步骤上下文的台账条数（上下文体积的上界之一）
+    "recent_result_max": 2,          # 上下文里额外保留的最近原始产出条数（旧实现固定 8 条×300 字）
 }
 
 TEMPLATE_RE = None  # 懒加载 compiled 正则（{{stepid.result}}）
@@ -1021,6 +1026,7 @@ class TaskSystem:
                                            timeout=t.timeout)
             if act.get("expect"):
                 await self._verify_expect(t, act["expect"], result)
+            self._ledger_observe(t, result)
             return result
         if kind == "llm":
             system = act.get("system") or ""
@@ -1032,6 +1038,7 @@ class TaskSystem:
                                           act.get("max_tokens") or 800, timeout=t.timeout)
             if act.get("expect"):
                 await self._verify_expect(t, act["expect"], result)
+            self._ledger_observe(t, result)
             return result
         if kind == "batch_inline":
             return await self._exec_batch_inline(act, timeout=t.timeout)
@@ -1073,18 +1080,21 @@ class TaskSystem:
     # ---- 语义级结果校验（expect）：结果"成功返回"且不报错,但内容没答到点子上 ----
 
     _VERIFIER_SYSTEM = (
-        "你是任务系统的结果校验器。判断给定结果是否满足期望，"
-        '只输出严格 JSON：{"ok":true,"reason":"..."} 或 {"ok":false,"reason":"不满足的具体原因"}。'
+        "你是任务系统的结果校验器兼事实提炼器。两件事：①判断给定结果是否满足期望；"
+        "②抽出这条结果里可被独立复核的环境事实（文件名/路径/数字/退出码/URL/错误码/ID），"
+        "不要复述过程、感想与计划。只输出严格 JSON："
+        '{"ok":true,"facts":["..."],"reason":"..."} 或 {"ok":false,"facts":["..."],"reason":"不满足的具体原因"}。'
     )
 
-    async def _verify_expect(self, t: Task, expect: str, result: Any) -> None:
+    async def _verify_expect(self, t: Task, expect: str, result: Any) -> list:
         """按步骤声明的 expect 语义校验结果；不满足则抛错（按步骤失败处理→可重试/反思）。
 
-        校验本身是一次 plan 渠道小调用（150 token 上限），计入流程 LLM 预算；
+        同一次调用顺手提炼「可复核的事实」交给台账：校验器本来就在读结果，让它多吐 3~5 条
+        事实是零额外成本，而台账是长流程不退化的事实来源（自评不可信，环境返回才可信）。
         校验器输出解析失败时放行——宁可漏判不可误杀。
         """
         if not self._cfg.get("expect_verify", True) or self._llm_executor is None:
-            return
+            return []
         # 计入父流程 LLM 预算（校验也是 LLM 调用）
         parent = self._tasks.get(t.parent) if t.parent else None
         if parent is not None:
@@ -1092,19 +1102,82 @@ class TaskSystem:
         prompt = (
             f"【期望】{str(expect)[:300]}\n"
             f"【实际结果】{_short(result, 1500)}\n"
-            "结果是否满足期望？只输出严格 JSON。"
+            "结果是否满足期望？并给出其中的可复核事实。只输出严格 JSON。"
         )
         try:
             raw = await self._exec_llm(self._VERIFIER_SYSTEM, prompt,
-                                       max_tokens=150, timeout=60)
+                                       max_tokens=320, timeout=60)
         except Exception as e:
             logger.warning("expect 校验调用失败，放行: %s", e)
-            return
+            return []
         d = _extract_json(raw)
-        if isinstance(d, dict) and d.get("ok") is False:
-            raise TaskSystemError(
-                f"结果校验未通过：{str(d.get('reason') or '不满足期望')[:150]}（期望: {str(expect)[:80]}）")
+        facts: list = []
+        if isinstance(d, dict):
+            facts = [str(x).strip() for x in (d.get("facts") or [])
+                     if str(x).strip()][:5]
+            if facts:
+                t.action["_audit_facts"] = facts  # 交给 _ledger_observe 落台账
+            if d.get("ok") is False:
+                raise TaskSystemError(
+                    f"结果校验未通过：{str(d.get('reason') or '不满足期望')[:150]}（期望: {str(expect)[:80]}）")
         # ok=True 或解析失败 → 放行
+        return facts
+
+    # ---- 流程台账：状态外置（对标 LongHorizon-Harness 的 task-state 管理） ----
+
+    def _ledger_file(self, job: Task) -> Path:
+        return Path(self.journal).parent / "flow_ledger" / f"{job.id}.json"
+
+    def _fact_from_result(self, act: dict, result: Any) -> str:
+        """从环境返回里抽一条可复核的事实（确定性提取，不额外花 LLM 调用）。"""
+        cap = int(self._cfg.get("ledger_fact_max", 160))
+        if isinstance(result, dict):
+            keys = ("url", "path", "file", "filepath", "dir", "count", "total", "ok",
+                    "status", "code", "exit_code", "pid", "id", "name", "size")
+            picked = [f"{k}={_short(result[k], 60)}" for k in keys
+                      if result.get(k) not in (None, "")]
+            if picked:
+                return _short("；".join(picked), cap)
+        who = act.get("tool") or act.get("name") or act.get("kind") or "step"
+        return _short(f"{who} 返回：{' '.join(_short(result, 1200).split())}", cap)
+
+    def _ledger_observe(self, t: Task, result: Any) -> None:
+        """步骤产出观测：把事实记进父流程台账。持久化随 journal 走，续跑不失忆。"""
+        if not self._cfg.get("flow_ledger", True):
+            return
+        parent = self._tasks.get(t.parent) if t.parent else None
+        if parent is None or parent.kind != "flow":
+            return
+        act = t.action or {}
+        facts = [f for f in (act.pop("_audit_facts", None) or []) if f]
+        if not facts:
+            facts = [self._fact_from_result(act, result)]
+        ledger = parent.action.setdefault("ledger", [])
+        sid = str(t.step_key or t.name)
+        fact_cap = int(self._cfg.get("ledger_fact_max", 160))
+        for f in facts:
+            ledger.append({"s": sid, "f": _short(f, fact_cap), "t": round(time.time(), 1)})
+        cap = int(self._cfg.get("ledger_cap", 80))
+        if len(ledger) > cap:
+            del ledger[:-cap]
+        self._flush_ledger(parent)
+        self._maybe_save(parent)
+
+    def _flush_ledger(self, job: Task) -> None:
+        """台账额外落一份人可读的 JSON——排查时不用翻整个 journal。"""
+        try:
+            path = self._ledger_file(job)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = str(path) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"task": job.id, "name": job.name,
+                           "goal": job.action.get("goal") or job.name,
+                           "updated_at": round(time.time(), 1),
+                           "ledger": job.action.get("ledger") or []},
+                          f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception as e:
+            logger.warning("台账落盘失败: %s", e)
 
     async def _exec_batch_inline(self, act: dict, timeout: Optional[float]) -> list:
         """流程内的 batch 步骤：gather + 信号量，结果按序返回。"""
@@ -1433,18 +1506,36 @@ class TaskSystem:
         self._enqueue(child)
 
     def _flow_context(self, job: Task) -> str:
-        """llm 步骤的全局上下文：任务目标 + 当前进度 + 已完成步骤结果摘要。
+        """llm 步骤的全局上下文：任务目标 + 台账事实（外置状态）+ 极少量最近原始产出。
 
-        长流程/重启续跑后，每一步仍知道自己为什么而做、前面做了什么——不失忆。
+        体积必须有上界：旧实现把每条已完成结果裁 300 字塞进去（最多 8 条），步骤越多
+        越臃肿，长流程后期反而看不清关键事实。现在主体是台账——每步从环境返回里提炼
+        的可复核事实，按条数（ledger_ctx_max）与单条长度（ledger_fact_max）双重封顶，
+        原始产出只留最近 recent_result_max 条。
         """
-        goal = (job.action.get("goal") or job.name or "").strip()
-        states = job.action.get("step_states") or {}
+        act = job.action
+        goal = (act.get("goal") or job.name or "").strip()
+        states = act.get("step_states") or {}
         lines = [f"【任务目标】{goal}", f"【当前进度】{job.status_text}"]
+
+        ledger = act.get("ledger") or []
+        if ledger:
+            cap_n = max(0, int(self._cfg.get("ledger_ctx_max", 24)))
+            shown = ledger[-cap_n:] if cap_n else []
+            if shown:
+                fact_cap = int(self._cfg.get("ledger_fact_max", 160))
+                lines.append("【已核实的事实】（各步从环境返回中提炼，按发生顺序）\n" + "\n".join(
+                    f"- [{e.get('s') or '?'}] {_short(e.get('f') or '', fact_cap)}" for e in shown))
+            if len(ledger) > len(shown):
+                lines.append(f"（更早的 {len(ledger) - len(shown)} 条事实已归档，不复述）")
+
+        recent_n = max(0, int(self._cfg.get("recent_result_max", 2)))
         done = [f"- {sid}：{_short(st.get('result'), 300)}"
                 for sid, st in states.items()
                 if st.get("state") == SUCCEEDED and st.get("result")]
-        if done:
-            lines.append("【已完成步骤及结果摘要】\n" + "\n".join(done[-8:]))
+        if done and recent_n:
+            lines.append("【最近步骤原始产出】\n" + "\n".join(done[-recent_n:]))
+
         running = [sid for sid, st in states.items() if st.get("state") == RUNNING]
         if running:
             lines.append("【并行进行中的其他步骤】" + "、".join(running))
