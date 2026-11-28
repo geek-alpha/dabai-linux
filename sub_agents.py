@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -42,6 +43,12 @@ _STATUS_LABEL = {
     ST_ERROR: "出错",
     ST_CANCELLED: "已取消",
 }
+
+# 子智能体工具 schema 的字符上限（兜底）。技能涨到几百个时，全能力 worker 的
+# tools 数组不能无限膨胀（当前 212 个工具 ≈ 106k 字符，已超主智能体 80k 上限）。
+# 超限只砍「档案/项目白名单之外的技能」；code_ops 等基本生存技能与基础工具永不掉。
+# 可用 settings.json -> subagents.max_tools_chars 覆盖。
+DEFAULT_MAX_TOOLS_CHARS = 120000
 
 # 交付报告（借鉴 dsh 的 Report stage）：只回自由文本，主控没法机械判断「它是要我做决定、
 # 还是失败了、还是做完可用」，只能整段读一遍再猜。让子智能体末行固定打一个标签，主控直接分桶。
@@ -79,11 +86,73 @@ def parse_report(text: str) -> dict:
     return out
 
 
+# 报告里点名的交付物：只认「带目录分隔符 + 已知扩展名」的 token。
+# 放宽到裸文件名会把正文里的 settings.json、v1.2 也当成产物——误报比漏报更糟：
+# 主控会因此把一份合格报告判成 blocked，白白多一轮复核。
+_CLAIM_EXT = frozenset({
+    "py", "pyi", "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue", "svelte",
+    "go", "java", "rs", "rb", "php", "c", "h", "cc", "cpp", "hpp", "cs",
+    "swift", "kt", "scala", "lua", "r", "sql", "sh", "ps1", "bat", "cmd",
+    "json", "yaml", "yml", "toml", "ini", "cfg", "conf", "env",
+    "md", "txt", "csv", "tsv", "html", "htm", "css", "scss", "less",
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "pdf",
+    "docx", "xlsx", "pptx", "mp4",
+})
+_CLAIM_TOKEN_RE = re.compile(r"[^\s`'\"“”‘’()\[\]{}<>，。；;、|]+")
+
+
+def claimed_paths(text: str, base: str = "") -> list:
+    """结论里声称产出的文件（绝对路径、normcase、去重）。
+
+    这是「子智能体说做完了」到「主控能验收」之间的机械对齐：报告可以写得
+    很漂亮而磁盘上什么都没落盘，抽查点名的文件是否存在是最便宜的反谎判据。
+    相对路径按 base（通常是工作区）解析。
+    """
+    out, seen = [], set()
+    root = str(base or "")
+    for tok in _CLAIM_TOKEN_RE.findall(str(text or "")):
+        t = tok.strip().strip(".,:：!?)）】》」\"'")
+        t = re.sub(r"^file:///", "", t, flags=re.I)
+        if "://" in t:
+            continue
+        t = re.sub(r":\d+(?:-\d+)?$", "", t)      # foo.py:12 → foo.py
+        if not re.search(r"[\\/]", t):
+            continue
+        base_name = os.path.basename(t)
+        if "." not in base_name or base_name.rsplit(".", 1)[-1].lower() not in _CLAIM_EXT:
+            continue
+        try:
+            p = t
+            if root and not os.path.isabs(p):
+                p = os.path.join(root, p)
+            p = os.path.normcase(os.path.abspath(p))
+        except Exception:
+            continue
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def missing_claimed_files(text: str, base: str = "") -> list:
+    """报告点名、但磁盘上不存在的文件。"""
+    out = []
+    for p in claimed_paths(text, base):
+        try:
+            if os.path.exists(p):
+                continue
+        except OSError:
+            pass
+        out.append(p)
+    return out
+
+
 MAX_CONCURRENT = 4          # 全局并发上限（超出排队），可经 settings.json -> agent.sub_max_concurrent 覆盖
 MAX_ROUNDS = 0             # 单 worker 最大「思考+工具」轮次（0=不限制，与主智能体一致），可经 settings.json -> agent.sub_max_tool_rounds 覆盖
 MAX_RUNTIME = 2 * 60 * 60       # 单 worker 最长运行时间（秒），防悬挂（默认 2 小时）
 SUB_MAX_EST_TOKENS = 600000  # 单 worker 预估 token 预算（防烧钱），可经 settings.json -> agent.sub_max_est_tokens 覆盖
 _MAX_WORKERS = 120          # 注册表上限
+MAX_ACCEPTANCE = 12         # 单 worker 契约里的验收判据上限（与 task_context 同口径）
 
 # 审计落盘：注册表在内存里，进程一重启就查不到 worker 干过什么（只剩产物文件 mtime 可反推）。
 _HIST_FILE = Path(__file__).resolve().parent / "data" / "sub_agents.jsonl"
@@ -123,6 +192,9 @@ def _hist_record(worker, event: str, note: str = "") -> None:
             "ts": time.time(),
             "result": worker.result[-1500:],
             "error": worker.error[:600],
+            "stop_reason": worker.stop_reason,
+            "tool_calls_used": worker.tool_calls_used,
+            "acceptance": (worker.contract or {}).get("acceptance") or [],
         }
         _HIST_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _HIST_FILE.open("a", encoding="utf-8") as f:
@@ -130,6 +202,131 @@ def _hist_record(worker, event: str, note: str = "") -> None:
         _hist_trim()
     except Exception as e:
         logger.warning("[SubAgent] 审计落盘失败: %s", e)
+
+
+def _norm_contract(extra) -> dict:
+    """子智能体交付契约归一化：acceptance（逐条可验收的判据）+ budget（工具调用/时长）。
+
+    为什么要有契约：子智能体从前只收一段任务文本，交回来的是一段自由结论，
+    主控无法机械判断「它到底做完了没有、凭什么说做完了」。契约把验收判据和
+    预算显式写进 worker，并在它超预算/原地打转时如实报 failed，而不是悄悄
+    把「被预算掐断」记成「已完成」。
+    """
+    ex = extra if isinstance(extra, dict) else {}
+    raw = ex.get("contract")
+    c = raw if isinstance(raw, dict) else {}
+    acc = c.get("acceptance") if c.get("acceptance") is not None else ex.get("acceptance")
+    items = []
+    if isinstance(acc, list):
+        for item in acc:
+            if isinstance(item, dict):
+                text = str(item.get("text") or item.get("name") or "").strip()
+            else:
+                text = str(item or "").strip()
+            if text:
+                items.append(text[:200])
+            if len(items) >= MAX_ACCEPTANCE:
+                break
+
+    def _pos_int(v) -> int:
+        try:
+            n = int(float(v))
+            return n if n > 0 else 0
+        except Exception:
+            return 0
+
+    budget = c.get("budget") if isinstance(c.get("budget"), dict) else c
+    secs = _pos_int(budget.get("max_seconds"))
+    if not secs and budget.get("max_minutes"):
+        try:
+            secs = _pos_int(float(budget.get("max_minutes") or 0) * 60)
+        except Exception:
+            secs = 0
+    return {
+        "acceptance": items,
+        "max_tool_calls": _pos_int(budget.get("max_tool_calls")),
+        "max_seconds": secs,
+    }
+
+
+def _contract_prompt(contract: dict) -> str:
+    """给 worker 的契约声明：验收判据 + 预算 + 报告证据要求。"""
+    acc = (contract or {}).get("acceptance") or []
+    calls = (contract or {}).get("max_tool_calls") or 0
+    secs = (contract or {}).get("max_seconds") or 0
+    if not (acc or calls or secs):
+        return ""
+    lines = ["【交付契约（主控按此验收，必须逐条回应）】"]
+    if acc:
+        lines.append("验收判据：")
+        lines += [f"  {i}. {a}" for i, a in enumerate(acc, 1)]
+        lines.append("最终 REPORT 行的证据段要逐条给出判据证据（文件:行号 / 命令输出 / 测试结果）；"
+                     "没做到就报 blocked 或 failed，不许报 ready。")
+        lines.append("主控会抽查报告里点名的文件是否真实存在：没落盘却报 ready 会被直接判为未完成。")
+    if calls or secs:
+        bits = []
+        if calls:
+            bits.append(f"最多 {calls} 次工具调用")
+        if secs:
+            bits.append(f"最长 {secs // 60} 分钟")
+        lines.append("预算：" + "，".join(bits) + "；超出会提前停止并标记未完成。")
+    return "\n".join(lines)
+
+
+def _project_contract_text() -> str:
+    """把主控任务账本里的项目级约定注入 worker：目录结构、接口、验收命令。
+
+    并行子智能体最常见的失败不是不会写代码，而是接口对不上：A 建 users.py、
+    B 建 user.py；A 返回 dict、B 按对象取属性。主控在 task_open 里写下的
+    layout/verify 就是这个项目的「共同语言」，派发时自动带上，比让每个
+    worker 自己猜可靠得多。读不到任务就返回空串（不影响单发任务）。
+    """
+    try:
+        from harness import task_context as tc
+        task = tc.current_task()
+    except Exception:
+        return ""
+    if not task:
+        return ""
+    bits = []
+    try:
+        from harness.project_session import context as _pctx
+        _root = str((_pctx() or {}).get("root") or "")
+    except Exception:
+        _root = ""
+    if _root:
+        bits.append(f"代码根：{_root}（相对路径默认落在这里；如需显式指定，"
+                    f"调用 code_*/shell_run 时传 root=\"{_root}\"）")
+    goal = str(task.get("goal") or "").strip()
+    if goal:
+        bits.append("目标：" + goal[:300])
+    acc = [str(a.get("text") or a) for a in (task.get("acceptance") or [])][:8]
+    if acc:
+        bits.append("验收判据：\n" + "\n".join(f"  {i}. {a}" for i, a in enumerate(acc, 1)))
+    layout = str(task.get("layout") or "").strip()
+    if layout:
+        bits.append("目录/接口约定（必须遵守，与并行的其它子智能体共用同一套）：\n"
+                    + layout[:800])
+    verify = str(task.get("verify") or "").strip()
+    if verify:
+        bits.append("验收命令：" + verify[:300]
+                    + "\n完成前自己跑一遍，把输出写进 REPORT 证据段。")
+    if not bits:
+        return ""
+    return "【项目契约（主控下发，与其它子智能体共用）】\n" + "\n".join(bits)
+
+
+def _contract_stop(reason: str, detail: str) -> str:
+    """预算/护栏提前停止时的收尾文本：必须带 REPORT: failed，防止被当成「已完成」。
+
+    这是本模块最关键的一处口径：从前 token 超限、原地打转、轮次用尽都是
+    直接 return 一段说明，parse_report 找不到 REPORT 行 → 主控按「已完成」转述，
+    用户看到的是「做完了」，实际是「被掐断」。
+    """
+    detail = str(detail or reason)[:160]
+    return (f"（{detail}）\n\n"
+            f"REPORT: failed | {detail} | 任务被提前终止（stop_reason={reason}），"
+            "未完成；主控需复核或拆小任务后重派")
 
 
 def _max_rounds() -> int:
@@ -480,6 +677,7 @@ class SubAgent:
         "id", "kind", "title", "task", "status", "logs", "result", "error",
         "ws", "owner", "extra", "created_at", "updated_at",
         "task_ref", "loop_task", "watchdog", "cancelled", "profile", "report",
+        "contract", "tool_calls_used", "stop_reason",
     )
 
     def __init__(self, task: str, title: str, ws, owner=None, extra: Optional[dict] = None,
@@ -497,6 +695,9 @@ class SubAgent:
         self.extra = extra or {}
         self.profile = str(profile or "").strip()   # 智能体档案 id（""=全能力通用执行者）
         self.report: dict = {}          # parse_report 解析出的交付阶段；没打 REPORT 行时为空
+        self.contract: dict = _norm_contract(self.extra)  # 验收判据 + 工具/时长预算
+        self.tool_calls_used: int = 0   # 本 worker 累计工具调用数（契约预算记账）
+        self.stop_reason: str = ""      # 提前终止原因：token/loop/max_rounds/tool_budget/time_budget
         self.created_at = time.time()
         self.updated_at = time.time()
         self.task_ref: Any = None        # 任务中心镜像 Task
@@ -518,6 +719,9 @@ class SubAgent:
             "status_label": self.status_label,
             "profile": self.profile,
             "report": dict(self.report),
+            "acceptance_count": len((self.contract or {}).get("acceptance") or []),
+            "tool_calls_used": self.tool_calls_used,
+            "stop_reason": self.stop_reason,
             "created_at": int(self.created_at * 1000),
             "updated_at": int(self.updated_at * 1000),
         }
@@ -527,6 +731,7 @@ class SubAgent:
                 "result": self.result,
                 "error": self.error,
                 "extra": self.extra,
+                "contract": dict(self.contract or {}),
                 "task_ref_id": self.task_ref.id if self.task_ref else "",
             })
         return base
@@ -544,7 +749,8 @@ class SubAgentManager:
         self._client = None
         self._client_model = ""
         self._tools: Optional[list] = None
-        self._tools_cache: dict[str, list] = {}   # 按档案 id 分组的过滤后工具集
+        self._tools_key: tuple = ()                # 基础工具集对应的项目/技能签名
+        self._tools_cache: dict[tuple, list] = {}   # (档案 id, 项目签名) → 过滤后工具集
         self._history: list[dict] = []            # 重启前跑过的 worker（每个 id 只留最后一次状态）
         self._load_history()
 
@@ -696,7 +902,7 @@ class SubAgentManager:
     async def _run_loop(self, worker: SubAgent) -> str:
         prof = _load_profile(worker.profile)
         client, model = self._get_client(prof)
-        tools = self._tool_defs(prof)
+        tools = self._tool_defs(prof, worker.task)
         # 与主智能体对齐：注入 harness 技能/插件说明书，让子智能体知道全部能力怎么用
         sys_content = SUB_SYSTEM
         active_skills: set = set()
@@ -714,7 +920,9 @@ class SubAgentManager:
             # 子智能体是新会话，无已激活技能 → 未激活的 on_demand 技能不逐条常驻，
             # 只汇总技能名清单，与主智能体「摘要与工具注册同步」保持一致。
             # 带档案时把该档案的技能视作「已激活」：说明书只注入相关技能，更聚焦也更省 token。
-            extras = get_harness_prompt_extras(active_skills)
+            # 任务检索命中的技能同样视作已激活，否则 worker 拿到工具却看不到说明书。
+            extras = get_harness_prompt_extras(
+                active_skills | set(self._task_skills(worker.task)))
             if extras:
                 sys_content += "\n\n【技能说明书（与主智能体相同）】\n" + extras
         except Exception:
@@ -730,9 +938,19 @@ class SubAgentManager:
         if _ui_n:
             logger.info("[SubAgent] 用户端输入已注入《%s》[%s]：%d 条",
                         worker.title, worker.id, _ui_n)
+        # 交付契约：验收判据 / 预算写进 worker 自己的任务书，它才知道「怎样算完成」。
+        _contract_text = _contract_prompt(worker.contract)
+        if _contract_text:
+            messages.append({"role": "user", "content": _contract_text})
+        _proj_text = _project_contract_text()
+        if _proj_text:
+            messages.append({"role": "user", "content": _proj_text})
         rounds = 0
         max_rounds = _max_rounds()          # 0 = 不限制（与主智能体一致）
         max_est_tokens = _max_est_tokens()
+        max_tool_calls = int((worker.contract or {}).get("max_tool_calls") or 0)
+        max_seconds = int((worker.contract or {}).get("max_seconds") or 0)
+        started = time.monotonic()
         est_tokens_used = 0
         # 死循环防护：记录每轮的「调用指纹 + 结果指纹」，两者都重复才算原地打转。
         # 只看调用会把合理轮询误杀（详见 LOOP_SAME_ROUNDS 处的说明）。
@@ -740,6 +958,12 @@ class SubAgentManager:
         loop_warned = False
         empty_retried = False
         while max_rounds <= 0 or rounds < max_rounds:
+            if max_seconds and time.monotonic() - started > max_seconds:
+                worker.stop_reason = "time_budget"
+                await self._mirror_log(
+                    worker, f"超过契约时长 {max_seconds}s，提前停止并标记未完成")
+                return _contract_stop(
+                    "time_budget", f"超过契约时长 {max_seconds}s，任务未完成")
             rounds += 1
             await self._mirror_log(worker, f"第 {rounds} 轮思考…")
             # 上下文视图：system + 最近 60 条完整 + 更早的压成片段（不再硬切丢弃）
@@ -755,10 +979,12 @@ class SubAgentManager:
             except Exception:
                 est_tokens_used = 0
             if est_tokens_used > max_est_tokens:
+                worker.stop_reason = "token_budget"
                 await self._mirror_log(
                     worker, f"已超出预估 token 预算（约 {est_tokens_used}），提前停止")
-                return (f"（子智能体已超出预估 token 预算（约 {est_tokens_used}），"
-                        "为控制成本提前停止；请缩小任务范围或分批执行）")
+                return _contract_stop(
+                    "token_budget",
+                    f"超出预估 token 预算（约 {est_tokens_used}），为控制成本提前停止")
             msg = await self._llm_call(client, model, llm_messages, tools)
             choice = msg.choices[0].message
             content = (choice.content or "").strip()
@@ -812,6 +1038,7 @@ class SubAgentManager:
                 parsed.append((idx, tc.function.name or "", args))
 
             results = await self._execute_calls(worker, parsed)
+            worker.tool_calls_used += len(tool_calls)
 
             # 结果必须按模型给出的原顺序回填，tool_call_id 一一对应
             for idx, tc in enumerate(tool_calls):
@@ -820,6 +1047,14 @@ class SubAgentManager:
                     "tool_call_id": tc.id or "",
                     "content": results.get(idx, "（工具结果丢失）"),
                 })
+
+            if max_tool_calls and worker.tool_calls_used >= max_tool_calls:
+                worker.stop_reason = "tool_budget"
+                await self._mirror_log(
+                    worker, f"已达契约工具预算（{worker.tool_calls_used}/{max_tool_calls}），提前停止")
+                return _contract_stop(
+                    "tool_budget",
+                    f"已达契约工具预算 {max_tool_calls} 次，任务未完成")
 
             # 原地打转检测：调用和结果都重复才算数。第一次只提醒（给模型自纠的
             # 机会），提醒后仍不收敛才停——子智能体是后台任务、用户不在场，
@@ -834,10 +1069,12 @@ class SubAgentManager:
                 else:
                     await self._mirror_log(
                         worker, f"提醒后仍在重复（连续 {LOOP_SAME_ROUNDS} 轮无新信息），已停止")
-                    return (f"（子智能体连续 {LOOP_SAME_ROUNDS} 轮调用相同的工具且返回"
-                            "完全相同的结果，没有任何新信息，已自动停止；"
-                            "请检查任务描述是否自相矛盾，或相关工具是否异常）")
-        return f"（子智能体达到最大轮次 {max_rounds} 轮，未能完成全部意图）"
+                    worker.stop_reason = "loop_guard"
+                    return _contract_stop(
+                        "loop_guard",
+                        f"连续 {LOOP_SAME_ROUNDS} 轮调用相同工具且结果完全一致，原地打转已停止")
+        worker.stop_reason = "max_rounds"
+        return _contract_stop("max_rounds", f"达到最大轮次 {max_rounds} 轮，未能完成全部意图")
 
     async def _execute_calls(self, worker: SubAgent, parsed: list) -> dict:
         """分批执行同一轮的全部工具调用，返回 {下标: 结果文本}。
@@ -871,6 +1108,13 @@ class SubAgentManager:
         2 小时看门狗才被杀——期间这个 worker 一直占着并发槽位空转，
         而并发槽位是全局稀缺资源（默认只有 4 个）。
         """
+        # 项目上下文总线：子智能体与主智能体用同一个项目根（显式传 root 时不覆盖），
+        # 否则派出去的 worker 会把相对路径写到大白自己的目录里。
+        try:
+            from harness.project_session import with_root as _wr
+            args = _wr(name, args)
+        except Exception:
+            pass
         cache = _get_cache()
         denied = _blocked_tool(worker, name)
         if denied:
@@ -886,7 +1130,24 @@ class SubAgentManager:
         timeout = _tool_timeout(name)
         ok = True
         try:
-            result = await asyncio.wait_for(self._execute_tool(name, args), timeout=timeout)
+            from harness import file_lock as _flock
+        except Exception:
+            _flock = None
+
+        async def _call():
+            return await asyncio.wait_for(self._execute_tool(name, args), timeout=timeout)
+
+        try:
+            # 与主智能体/其他 worker 的文件写锁互斥，避免并发改同一文件互相覆盖。
+            if _flock is not None and _flock.needs_lock(name, args):
+                try:
+                    async with _flock.write_lock(name, args, owner=worker.id,
+                                                 wait_timeout=min(60.0, timeout)):
+                        result = await _call()
+                except _flock.LockBusy as e:
+                    result, ok = f"工具 {name} 未执行：{e}", False
+            else:
+                result = await _call()
         except (asyncio.TimeoutError, TimeoutError):
             result, ok = f"工具 {name} 执行超时（{timeout:.0f}s），已中止本次调用", False
         except asyncio.CancelledError:
@@ -1020,70 +1281,207 @@ class SubAgentManager:
         override = str((profile or {}).get("model") or "").strip()
         return self._client, (override or self._client_model)
 
+    # ---------- 工具表收敛 ----------
+
+    def _project_sig(self) -> tuple:
+        """当前项目上下文签名（id + skills_allow）：项目切换后工具集必须重算。"""
+        try:
+            from harness import project_session as _ps
+
+            ctx = _ps.context()
+            return (str(ctx.get("id") or ""), tuple(ctx.get("skills_allow") or []))
+        except Exception:
+            return ("", ())
+
+    def _max_tools_chars(self) -> int:
+        """子智能体工具 schema 的字符预算（settings.json -> subagents.max_tools_chars）。"""
+        try:
+            from agent import load_config
+
+            v = int(load_config().get("subagents", {}).get(
+                "max_tools_chars", DEFAULT_MAX_TOOLS_CHARS) or DEFAULT_MAX_TOOLS_CHARS)
+            return max(20000, v)
+        except Exception:
+            return DEFAULT_MAX_TOOLS_CHARS
+
+    @staticmethod
+    def _tools_chars(tools) -> int:
+        try:
+            return len(json.dumps(tools, ensure_ascii=False))
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _dedup(tools) -> list:
+        """按工具名去重，保持首次出现顺序（顺序稳定，裁剪结果才可复现）。"""
+        out, seen = [], set()
+        for t in tools or []:
+            name = str((t.get("function") or {}).get("name") or "")
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            out.append(t)
+        return out
+
+    def _enabled_skill_names(self) -> list:
+        """全部启用技能名（按名称排序：预算裁剪的顺序必须可复现）。"""
+        try:
+            from harness import get_harness
+
+            return sorted(
+                str(x.get("name") or "") for x in get_harness().skills.list_info()
+                if x.get("enabled") and not x.get("broken") and x.get("name"))
+        except Exception as e:
+            logger.warning("[SubAgent] 读取技能清单失败: %s", e)
+            return []
+
+    def _skill_specs(self, names) -> list:
+        """按技能名取完整工具定义（无论披露级别；禁用/损坏技能返回空）。"""
+        out = []
+        try:
+            from harness import get_harness
+
+            h = get_harness()
+            for name in names:
+                out.extend(h.skills.tool_specs_for(str(name)) or [])
+        except Exception as e:
+            logger.warning("[SubAgent] 读取技能工具失败: %s", e)
+        return out
+
     def _tools_base(self) -> list:
-        """全量工具（排除 sub_agent_* 自身，防无限递归下发）。
+        """基础工具：内置/插件工具 + 基本生存技能 + 项目白名单技能。
 
-        必须绕过渐进披露：开启时 collect_tool_specs() 只返回 skill_help（实测
-        load_local_tools() 产出 count=1），而 skill_help 的动态注册只作用于主智能体
-        —— 子智能体的工具表在请求时就冻结了，读说明书也补不回来。
-        实测代价：定时·自我迭代循环的 worker 只有 skill_help，一条命令都跑不了。
+        为什么不再无条件塞全部技能：技能涨到几百个时，每个 worker 的 tools 数组会
+        先在这里爆掉（实测 212 个工具 ≈ 106k 字符，已超主智能体 80k 上限）。
+        全能力场景（无档案）由 `_tool_defs` 在预算内补技能；有档案时只补档案技能。
+        项目 skills_allow 非空时按白名单过滤，与主智能体口径一致。
         """
-        if self._tools is None:
-            try:
-                from agent import load_local_tools
-                self._tools = [
-                    t for t in load_local_tools()
-                    if not (t.get("function") or {}).get("name", "").startswith("sub_agent_")
-                ]
-            except Exception as e:
-                logger.warning("[SubAgent] 工具列表加载失败: %s", e)
-                self._tools = []
-            try:
-                from harness import get_harness
-                seen = {str((t.get("function") or {}).get("name") or "") for t in self._tools}
-                for t in (get_harness().skills.tool_specs() or []):
-                    n = str((t.get("function") or {}).get("name") or "")
-                    if n.startswith("sub_agent_"):
-                        continue
-                    if n and n not in seen:
-                        seen.add(n)
-                        self._tools.append(t)
-            except Exception as e:
-                logger.warning("[SubAgent] 技能工具 schema 补齐失败: %s", e)
-        return self._tools
+        try:
+            from agent_profiles import SKILLS_DIR
 
-    def _tool_defs(self, profile: Optional[dict] = None) -> list:
-        """按智能体档案过滤的工具列表。
+            mtime = SKILLS_DIR.stat().st_mtime_ns
+        except Exception:
+            mtime = 0
+        key = (self._project_sig(), mtime)
+        if self._tools is not None and self._tools_key == key:
+            return self._tools
 
-        缓存按档案 id 分组：不同档案的工具集不同，共用一份缓存会串味
-        （「测试员」拿到「核心开发」的工具 = 档案形同虚设）。
+        base: list = []
+        always = ("code_ops",)
+        try:
+            from agent import load_local_tools
+            from agent_profiles import ALWAYS_SKILLS, all_skill_tools
 
-        额外补一步：把白名单技能的完整 schema 直接读出来并进去——
-        渐进披露下未激活技能的工具不在 collect_tool_specs() 里，不补就会把
-        「技能白名单」变成「把技能禁用」，与档案本意完全相反。
+            always = tuple(ALWAYS_SKILLS) or always
+            skill_names = all_skill_tools()
+            raw = [t for t in load_local_tools()
+                   if not (t.get("function") or {}).get("name", "").startswith("sub_agent_")]
+            # 技能工具由下面的白名单重新装配：load_local_tools 里的 full 技能可能
+            # 不在项目白名单内，不能原样留下（否则白名单形同虚设）。
+            base = [t for t in raw
+                    if str((t.get("function") or {}).get("name") or "") not in skill_names]
+        except Exception as e:
+            logger.warning("[SubAgent] 工具列表加载失败: %s", e)
+
+        allow = list(self._project_sig()[1])
+        picked = list(always)
+        picked += [n for n in allow if n not in picked]
+        tools = self._dedup(base + self._skill_specs(picked))
+        self._tools = tools
+        self._tools_key = key
+        return tools
+
+    def _task_skill_limit(self) -> int:
+        """派活时按任务检索的技能数上限（settings.json -> subagents.task_skill_limit）。"""
+        try:
+            from agent import load_config
+
+            v = int(load_config().get("subagents", {}).get("task_skill_limit", 8) or 8)
+            return max(1, min(v, 50))
+        except Exception:
+            return 8
+
+    def _task_skills(self, task: str) -> list:
+        """按任务描述挑技能（与 skill_find 同一套本地检索，不额外调 LLM）。"""
+        q = str(task or "").strip()
+        if not q:
+            return []
+        try:
+            from harness import get_harness
+
+            return get_harness().skills.match(q, self._task_skill_limit())
+        except Exception as e:
+            logger.warning("[SubAgent] 任务技能检索失败（忽略）: %s", e)
+            return []
+
+    def _tool_defs(self, profile: Optional[dict] = None, task: str = "") -> list:
+        """按「基础工具 > 生存技能 > 档案/项目白名单技能 > 任务命中技能」收敛工具表。
+
+        - 项目 skills_allow 非空时是硬边界（子智能体没有 skill_help 动态激活，
+          名单外技能的工具不能常驻）；
+        - 档案声明的技能优先保留；
+        - 档案没写技能（全能力 worker）时，按任务描述检索 top-K 技能，不再铺全部；
+          检索零命中才退回「全部技能」兜底（无法判断时宁可多给，别让 worker 没工具）；
+        - 超过字符预算时，从优先级最低的技能开始跳过（生存技能永不掉）。
         """
-        key = str((profile or {}).get("id") or "")
+        base = list(self._tools_base())
+        sig = self._project_sig()
+        matched = self._task_skills(task)
+        key = (str((profile or {}).get("id") or ""), sig, self._tools_key, tuple(matched))
         if key in self._tools_cache:
             return self._tools_cache[key]
-        base = self._tools_base()
-        if not profile:
+
+        try:
+            from agent_profiles import ALWAYS_SKILLS, active_skills_for, resolve_tools
+        except Exception as e:
+            logger.warning("[SubAgent] 档案工具过滤失败，退回基础工具: %s", e)
             self._tools_cache[key] = base
             return base
-        try:
-            from agent_profiles import (resolve_tools, extra_skill_tool_specs,
-                                        active_skills_for)
-            merged = list(base)
-            seen = {str(((t or {}).get("function") or {}).get("name") or "") for t in merged}
-            for t in extra_skill_tool_specs(active_skills_for(profile), all_when_empty=True):
-                n = str((t.get("function") or {}).get("name") or "")
-                if n and n not in seen:
-                    seen.add(n)
-                    merged.append(t)
-            self._tools_cache[key] = resolve_tools(profile, merged)
-        except Exception as e:
-            logger.warning("[SubAgent] 档案工具过滤失败，退回全量: %s", e)
-            self._tools_cache[key] = base
-        return self._tools_cache[key]
+
+        allow = list(sig[1])
+        enabled = self._enabled_skill_names()
+        declared = active_skills_for(profile) or []
+        if allow:
+            # 项目白名单是硬边界：生存技能 + 白名单内的档案技能 + 白名单，
+            # 档案声明的名单外技能、任务命中的名单外技能都不得常驻。
+            order = list(ALWAYS_SKILLS) + [s for s in declared if s in allow] + allow
+            pool = [s for s in dict.fromkeys(order) if s in enabled]
+        elif declared:
+            pool = [s for s in dict.fromkeys(list(declared) + matched) if s in enabled]
+        elif matched:
+            # 全能力 worker：只补任务命中的技能
+            pool = [s for s in dict.fromkeys(list(ALWAYS_SKILLS) + matched) if s in enabled]
+        else:
+            # 检索零命中：无法判断需要什么，退回全部技能（仍受预算约束）
+            pool = [s for s in ALWAYS_SKILLS if s in enabled]
+            pool += [s for s in enabled if s not in pool]
+
+        known = {str((t.get("function") or {}).get("name") or "") for t in base}
+        max_chars = self._max_tools_chars()
+        merged = list(base)
+        chars = self._tools_chars(base)
+        for sname in pool:
+            add = self._dedup([
+                t for t in self._skill_specs([sname])
+                if str((t.get("function") or {}).get("name") or "") not in known
+                and str((t.get("function") or {}).get("name") or "") != ""
+            ])
+            if not add:
+                continue
+            add_chars = self._tools_chars(add)
+            # 生存技能不参与预算裁剪：宁可超预算，也不能让 worker 失去基本行动力
+            if sname not in ALWAYS_SKILLS and chars + add_chars > max_chars:
+                continue
+            merged.extend(add)
+            chars += add_chars
+            known.update(str((t.get("function") or {}).get("name") or "") for t in add)
+
+        # 项目白名单技能与任务命中技能都算「本次允许」：不能被档案的技能列表二次筛掉
+        extra = list(dict.fromkeys(allow + matched))
+        out = (resolve_tools(profile, merged, extra_skills=extra)
+               if profile else merged)
+        self._tools_cache[key] = out
+        return out
 
     # ---------- 取消 / 终态 ----------
 
@@ -1108,6 +1506,32 @@ class SubAgentManager:
         if result:
             worker.result = result[:4000]
             worker.report = parse_report(worker.result)
+        # 契约兜底：带了验收判据却没按格式交证据的，不能按「已完成」汇报。
+        # 这是「子智能体说做完了」与「主控能验收」之间的最后一道对齐。
+        if (status == ST_DONE and (worker.contract or {}).get("acceptance")
+                and not (worker.report or {}).get("stage")):
+            acc = worker.contract.get("acceptance") or []
+            worker.report = {
+                "stage": RP_BLOCKED,
+                "summary": "未按交付契约提交逐条验收证据",
+                "detail": "验收判据：" + "；".join(a[:80] for a in acc[:6]),
+                "question": "子智能体没有给出逐条证据，需主控复核后再采信",
+            }
+        # 证据抽查：报 ready 且带验收判据时，报告点名的文件必须真的在磁盘上。
+        # 全部落空的典型情形是「描述得很完整、其实一步没落盘」——主控若整段
+        # 采信，就是把子智能体的谎报原样转述给用户。
+        if (status == ST_DONE and (worker.report or {}).get("stage") == RP_READY
+                and (worker.contract or {}).get("acceptance")):
+            base = worker.ws if isinstance(worker.ws, str) else ""
+            claims = claimed_paths(worker.result or "", base)
+            missing = [p for p in claims if not os.path.exists(p)]
+            if claims and len(missing) == len(claims):
+                worker.report = {
+                    "stage": RP_BLOCKED,
+                    "summary": "交付证据不成立：报告点名的文件都不存在",
+                    "detail": "查无此文件：" + "；".join(missing[:5]),
+                    "question": "报告声称产出的文件在磁盘上找不到，需主控复核后再采信",
+                }
         if error:
             worker.error = error[:2000]
             worker.logs.append(f"✗ {error[:200]}")
@@ -1233,7 +1657,15 @@ class SubAgentManager:
             )
             orch = get_orchestrator()
             if status == ST_DONE:
-                await orch.set_result(worker.task_ref, tail or "子智能体已完成", STATUS_DONE)
+                # 契约提前终止 / 未交证据：任务中心不能记「已完成」，
+                # 否则 UI 与主控收到的 REPORT failed 互相矛盾。
+                stage = (worker.report or {}).get("stage")
+                if worker.stop_reason or stage in (RP_FAILED, RP_BLOCKED):
+                    await orch.set_error(
+                        worker.task_ref,
+                        tail or f"子智能体未完成（{worker.stop_reason or stage}）")
+                else:
+                    await orch.set_result(worker.task_ref, tail or "子智能体已完成", STATUS_DONE)
             elif status == ST_ERROR:
                 await orch.set_error(worker.task_ref, tail or "子智能体执行出错")
             else:

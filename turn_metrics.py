@@ -276,6 +276,19 @@ def summarize(limit: int = 0) -> dict:
     seg_avg = ({k: int(_avg([x.get(k, 0) or 0 for x in _segs])) for k in _seg_keys}
                if _segs else {})
 
+    # ---- 时间构成：一次往返慢在 prefill 还是输出生成 ----
+    # ttft 含排队与 prefill，gen 是首块之后逐 token 生成，二者之和 ≈ 调用总耗时。
+    # 决策口径：gen 占比高 → 砍输出长度与往返次数；ttft 占比高 → 查前缀缓存
+    # 与提供方排队。没有这两个数，「慢」只能靠猜。分母 timed_calls 只含
+    # 走过流式计时的调用（非流式分支不计入），所以老记录里是 0 → 返回 None。
+    _timed = sum(r.get("timed_calls", 0) or 0 for r in rows)
+    _ttft_sum = sum(r.get("ttft_ms", 0) or 0 for r in rows)
+    _gen_sum = sum(r.get("gen_ms", 0) or 0 for r in rows)
+    _timed_span = _ttft_sum + _gen_sum
+    ttft_ms_avg = round(_ttft_sum / _timed) if _timed else None
+    gen_ms_avg = round(_gen_sum / _timed) if _timed else None
+    gen_share = round(_gen_sum / _timed_span, 3) if _timed_span else None
+
     total_calls = sum(calls)
     total_batches = sum(batches)
     total_re = sum(re_reads) + sum(cross)
@@ -288,6 +301,31 @@ def summarize(limit: int = 0) -> dict:
     active_calls = sum(c for c, _ in active)
     active_batches = sum(b for _, b in active if b > 0)
 
+    # ---- 时间归属：一轮的时间到底花在哪 ----
+    # duration = llm + tool + 差额。差额是上下文压缩、序列化、写盘、等用户。
+    # 此前只有总时长和「LLM 内部的 ttft/gen」，工具与本地开销完全无归属——
+    # 「23 秒一往返」该砍模型还是砍工具，只能靠猜。三项对齐后才能算账。
+    # 分母用 llm_calls 而不是轮数：往返数在变，按轮平均会把两个变量混成一个。
+    # 只统计「有归属数据」的行。老记录没有 llm_ms/tool_ms，若混进来，
+    # duration - 0 - 0 会把它们全记成「100% 本地开销」——假数据比没数据更坏，
+    # 它会让人以为优化了工具就万事大吉。分母也随之一致，都用这些行的往返数。
+    _owned_rows = [r for r in rows if (r.get("llm_ms") or r.get("tool_ms"))]
+    _owned_n = len(_owned_rows)
+    _owned_calls = sum(r.get("llm_calls", 0) or 0 for r in _owned_rows)
+    _llm_ms_sum = sum(r.get("llm_ms", 0) or 0 for r in _owned_rows)
+    _tool_ms_sum = sum(r.get("tool_ms", 0) or 0 for r in _owned_rows)
+    _dur_ms_sum = sum(r.get("duration_ms", 0) or 0 for r in _owned_rows)
+    # 差额可能为负（少数轮次计时点跨了轮边界而 duration 取的是别处），
+    # 夹到 0 而不是报错：观测值不能因为口径毛刺就让整份摘要失效。
+    _local_ms_sum = max(0.0, _dur_ms_sum - _llm_ms_sum - _tool_ms_sum)
+    _owned_span = _llm_ms_sum + _tool_ms_sum + _local_ms_sum
+    llm_s_per_call = (round(_llm_ms_sum / _owned_calls / 1000, 2)
+                      if _owned_calls and _llm_ms_sum else None)
+    tool_s_per_call = (round(_tool_ms_sum / _owned_calls / 1000, 3)
+                       if _owned_calls and _tool_ms_sum else None)
+    local_s_per_round = (round(_local_ms_sum / _owned_n / 1000, 1)
+                         if _owned_n else None)
+
     return {
         "rounds": rounds,
         "tool_rounds_avg": _avg(tool_rounds),
@@ -299,6 +337,12 @@ def summarize(limit: int = 0) -> dict:
         "cross_reads_total": sum(cross),
         "re_read_rate": (round(total_re / total_calls, 4) if total_calls else 0.0),
         "duration_s_avg": round(_avg([r.get("duration_ms", 0) or 0 for r in rows]) / 1000, 1),
+        # 单次 LLM 调用的时间构成（ms）。gen_share 是判断该砍输入还是砍输出的
+        # 唯一判据：贴近 1 = 时间全花在逐 token 生成上，砍 prompt 没用。
+        "ttft_ms_avg": ttft_ms_avg,
+        "gen_ms_avg": gen_ms_avg,
+        "gen_share": gen_share,
+        "timed_calls": _timed,
         # 「整轮成功」这个指标原来用的是「本轮有无任何工具报错」——口径过严：
         # 一轮里 grep 没匹配到、命令返回非零退出码，整轮就被记为失败，
         # 但用户看到的结果其实是成功的。改为两个诚实的量：
@@ -346,6 +390,17 @@ def summarize(limit: int = 0) -> dict:
         "cost_at_99_hit": int(cost_at_99),
         "prefix_breaks": prefix_breaks,
         "prefix_break_cost": break_cost,
+        # ---- 时间归属（秒）----
+        # llm_s_per_call + tool_s_per_call 就是一次往返的实际构成；
+        # local_s_per_round 是每轮未归属开销（总时长减两者，夹到 0）。
+        # *_share 是归因占比，三者相加≈1（差额为 0 时）。
+        "llm_s_per_call": llm_s_per_call,
+        "tool_s_per_call": tool_s_per_call,
+        "local_s_per_round": local_s_per_round,
+        "llm_share": (round(_llm_ms_sum / _owned_span, 3) if _owned_span else None),
+        "tool_share": (round(_tool_ms_sum / _owned_span, 3) if _owned_span else None),
+        "local_share": (round(_local_ms_sum / _owned_span, 3) if _owned_span else None),
+        "timed_owned_rounds": _owned_n,
         "seg_avg": seg_avg,
     }
 

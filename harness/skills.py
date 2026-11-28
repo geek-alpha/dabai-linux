@@ -42,6 +42,65 @@ from ._reload import evict_dir_modules
 
 logger = logging.getLogger("harness.skills")
 
+# 技能清单在 system prompt 里的内联上限：不超过就把技能名逐条列出（现状，便于模型
+# 扫一眼就命中）；超过就只给「能力域摘要 + skill_find 检索入口」，避免技能搞到
+# 几百个时提示词被技能名撑爆。
+SKILL_LIST_INLINE_LIMIT = 40
+
+
+def _skill_tokens(text: str) -> set[str]:
+    """把一段文字切成检索词：英文/数字按词，中文按 2-gram（单字保留单字）。
+
+    中文没有空格分词，2-gram 是不引依赖、又能让「下载视频」命中「视频下载」的
+    最简单做法；英文按 2 字符以上的词切，避免 a/is 这类噪声。
+    """
+    s = str(text or "").lower()
+    toks = set(re.findall(r"[a-z0-9_\-]{2,}", s))
+    for seg in re.findall(r"[\u4e00-\u9fff]+", s):
+        if len(seg) == 1:
+            toks.add(seg)
+        else:
+            toks.update(seg[i:i + 2] for i in range(len(seg) - 1))
+    return toks
+
+
+def _score_skill(query: str, query_tokens: set[str], item: dict) -> int:
+    """给技能索引条目打相关度分（纯本地、可解释，不引向量库）。
+
+    权重顺序反映「哪里的命中更可信」：技能名 > 作者写的 triggers > 标题 >
+    描述。query 是原文子串时额外加分，让「完整说出的技能名/短语」排最前。
+    """
+    name = str(item.get("name") or "").lower()
+    title = str(item.get("title") or "").lower()
+    desc = str(item.get("description") or "").lower()
+    triggers = item.get("triggers") or []
+    score = 0
+    if query == name:
+        score += 100
+    elif name and (query in name or name in query):
+        score += 40
+    trigger_tokens: set[str] = set()
+    for t in triggers:
+        tl = str(t).lower()
+        if tl and (query in tl or tl in query):
+            score += 30
+        trigger_tokens |= _skill_tokens(tl)
+    name_tokens = _skill_tokens(name)
+    title_tokens = _skill_tokens(title)
+    desc_tokens = _skill_tokens(desc)
+    for tok in query_tokens:
+        if tok in trigger_tokens:
+            score += 8
+        if tok in name_tokens:
+            score += 6
+        if tok in title_tokens:
+            score += 3
+        if tok in desc_tokens:
+            score += 2
+    if query and (query in title or query in desc):
+        score += 5
+    return score
+
 
 class SkillError(Exception):
     """技能加载/执行错误。"""
@@ -149,12 +208,17 @@ class SkillRegistry:
         disclosure = str(m.get("disclosure") or "").strip().lower()
         if disclosure not in ("full", "on_demand"):
             disclosure = "full"
+        raw_triggers = m.get("triggers") or []
+        triggers = ([str(t).strip() for t in raw_triggers if str(t).strip()]
+                    if isinstance(raw_triggers, list) else [])
         return {
             "name": name,
             "title": str(m.get("title") or "").strip() or name,
             "version": str(m.get("version") or "1.0.0"),
             "description": str(m.get("description") or "").strip(),
             "author": str(m.get("author") or "").strip(),
+            "domain": str(m.get("domain") or "").strip(),
+            "triggers": triggers,
             "enabled": bool(m.get("enabled", True)),
             "disclosure": disclosure,
             "path": str(manifest_path.parent),
@@ -331,12 +395,16 @@ class SkillRegistry:
             out.extend(list(entry.get("tools", {}).values()))
         return out
 
-    def tool_specs_progressive(self) -> list:
+    def tool_specs_progressive(self, allow=None) -> list:
         """渐进披露模式下的工具定义：只返回 full 技能的 OpenAI 工具。
 
         on_demand 技能的工具不注入（其用法经 skill_help 按需拉取），
-        从而大幅削减每轮固定注入的工具 schema 体积。"""
+        从而大幅削减每轮固定注入的工具 schema 体积。
+
+        `allow` 为项目级技能白名单（project profile 的 skills_allow）：非空时
+        名单外技能一律按 on_demand 处理——不常驻工具，仍可经 skill_help 按需加载。"""
         self.ensure_loaded()
+        allow_set = {str(x).strip() for x in (allow or []) if str(x).strip()}
         out = []
         for name, entry in self._loaded.items():
             if entry.get("broken"):
@@ -344,6 +412,8 @@ class SkillRegistry:
             if not self.is_enabled(name):
                 continue
             if entry.get("disclosure") == "on_demand":
+                continue
+            if allow_set and name not in allow_set:
                 continue
             out.extend(list(entry.get("tools", {}).values()))
         return out
@@ -390,18 +460,23 @@ class SkillRegistry:
         return (f"【技能 {title}】{desc}。"
                 f"需要完整用法时调用 skill_help(\"{name}\") 查看说明书。")
 
-    def brief_extras(self, active_skills=None) -> str:
+    def brief_extras(self, active_skills=None, allow=None) -> str:
         """渐进披露模式下的 system prompt 片段（与工具注册同步）。
 
         - `full` 技能：注入完整 prompt（行为不变）；
         - `on_demand` 技能：若已在 `active_skills`（即已通过 skill_help 激活、工具已注册）
           则注入其一句话摘要；否则只汇总成一行技能名清单——不再逐条常驻，避免摘要常驻
           却调不出工具（诱导模型直接调未注册工具）。
+        - `allow` 为项目级技能白名单：非空时名单外技能一律按 on_demand 处理。
+        - on_demand 技能超过 SKILL_LIST_INLINE_LIMIT 个时只给能力域摘要 + skill_find
+          入口，不再逐条罗列（技能几百个时提示词不能被名字撑爆）。
+
         这保证「工具定义说明」跟随「技能激活状态」收敛（激活集按会话保持，
         与 agent._stabilize_tools_for_new_turn 一致）。
         """
         self.ensure_loaded()
         active = set(active_skills or [])
+        allow_set = {str(x).strip() for x in (allow or []) if str(x).strip()}
         parts = []
         on_demand_names = []
         for name, entry in self._loaded.items():
@@ -409,7 +484,9 @@ class SkillRegistry:
                 continue
             if not self.is_enabled(name):
                 continue
-            if entry.get("disclosure") == "on_demand":
+            on_demand = (entry.get("disclosure") == "on_demand"
+                         or (allow_set and name not in allow_set))
+            if on_demand:
                 if name in active:
                     parts.append(entry.get("brief") or self._build_brief(entry))
                 else:
@@ -419,19 +496,111 @@ class SkillRegistry:
                 if p:
                     parts.append(p)
         if on_demand_names:
-            # 只列技能名时模型判断不了"这活该不该用某个技能"，只能凭已有工具硬干。
-            # 每个未激活技能附一句触发判据（取自 description 首个短句，压到 30 字内），
-            # 让"扫清单→命中触发→skill_help"成为可执行动作。
-            items = []
-            for name in sorted(on_demand_names):
-                hint = self._trigger_hint(self._loaded.get(name) or {})
-                items.append(f"{name}（{hint}）" if hint else name)
-            parts.append(
-                "【可按需加载的技能】动手前先扫一遍这份清单，命中触发场景就先 "
-                "skill_help(\"技能名\") 加载其工具与说明；不确定该用哪个也先看说明书。\n"
-                + "、".join(items)
-            )
+            if len(on_demand_names) > SKILL_LIST_INLINE_LIMIT:
+                parts.append(self._on_demand_overview(on_demand_names))
+            else:
+                # 只列技能名时模型判断不了"这活该不该用某个技能"，只能凭已有工具硬干。
+                # 每个未激活技能附一句触发判据（取自 description 首个短句，压到 30 字内），
+                # 让"扫清单→命中触发→skill_help"成为可执行动作。
+                items = []
+                for name in sorted(on_demand_names):
+                    hint = self._trigger_hint(self._loaded.get(name) or {})
+                    items.append(f"{name}（{hint}）" if hint else name)
+                parts.append(
+                    "【可按需加载的技能】动手前先扫一遍这份清单，命中触发场景就先 "
+                    "skill_help(\"技能名\") 加载其工具与说明；不确定该用哪个也先看说明书。\n"
+                    + "、".join(items)
+                )
         return "\n\n".join(parts)
+
+    def _on_demand_overview(self, names: list) -> str:
+        """技能过多时的摘要：按能力域计数 + 指向 skill_find（不再逐条列名）。"""
+        groups: dict[str, int] = {}
+        for name in names:
+            info = (self._loaded.get(name) or {}).get("info") or {}
+            domain = str(info.get("domain") or "").strip() or "其它"
+            groups[domain] = groups.get(domain, 0) + 1
+        summary = "、".join(f"{d}({n})" for d, n in
+                            sorted(groups.items(), key=lambda p: (-p[1], p[0])))
+        return (
+            f"【可按需加载的技能】共 {len(names)} 个未常驻。能力域：{summary}。\n"
+            "要用的技能不在上面时，先 skill_find(\"你要做的事/关键词\") 检索候选，"
+            "再用 skill_help(\"技能名\") 加载其工具与完整用法。"
+        )
+
+    def skill_index(self) -> list:
+        """技能索引：名称/标题/描述/能力域/触发词/披露级别（skill_find 的数据源）。"""
+        self.ensure_loaded()
+        out = []
+        for name, entry in self._loaded.items():
+            info = entry.get("info") or {}
+            out.append({
+                "name": name,
+                "title": info.get("title") or name,
+                "description": info.get("description") or "",
+                "domain": info.get("domain") or "",
+                "disclosure": entry.get("disclosure") or "full",
+                "triggers": list(info.get("triggers") or []),
+                "enabled": self.is_enabled(name),
+                "broken": bool(entry.get("broken")),
+            })
+        return out
+
+    def _search(self, query: str):
+        """检索核心：返回 (归一化关键词, 可用技能条目, 按相关度排序的命中列表)。
+
+        供 skill_find（格式化给模型看）与子智能体派活选技能（只要名字）共用。
+        """
+        q = re.sub(r"\s+", " ", str(query or "")).strip().lower()
+        items = [x for x in self.skill_index()
+                 if x.get("enabled") and not x.get("broken")]
+        if not q:
+            return q, items, []
+        query_tokens = _skill_tokens(q)
+        scored = []
+        for item in items:
+            score = _score_skill(q, query_tokens, item)
+            if score > 0:
+                scored.append((score, item))
+        scored.sort(key=lambda p: (-p[0], p[1]["name"]))
+        return q, items, scored
+
+    @staticmethod
+    def _clamp_limit(limit, default: int = 5) -> int:
+        try:
+            return max(1, min(int(limit or default), 20))
+        except (TypeError, ValueError):
+            return default
+
+    def match(self, query: str, limit: int = 5) -> list:
+        """按关键词返回命中的技能名（子智能体派活时按任务挑技能用）。"""
+        _q, _items, scored = self._search(query)
+        return [item["name"] for _score, item in scored[:self._clamp_limit(limit)]]
+
+    def find(self, query: str, limit: int = 5) -> str:
+        """按关键词检索技能（skill_find 工具的实现）。
+
+        纯本地打分：技能名 > triggers > 标题 > 描述，中文 2-gram、英文按词；
+        返回 top-K 技能名 + 一句话 + 下一步动作。无命中时给出可用清单，避免模型
+        凭幻觉技能名乱调 skill_help。"""
+        limit = self._clamp_limit(limit)
+        q, items, scored = self._search(query)
+        if not q:
+            return (f"请给出检索关键词（如「改代码」「发飞书」「下载视频」）。"
+                    f"当前可用技能 {len(items)} 个。")
+        if not scored:
+            names = "、".join(sorted(x["name"] for x in items)[:20])
+            more = "…" if len(items) > 20 else ""
+            return (f"没有技能命中「{q}」（当前可用 {len(items)} 个：{names}{more}）。"
+                    "换个关键词（技能名/用途/工具名）再试，或直接说你要做什么。")
+        lines = [f"命中 {len(scored[:limit])} 个技能（按相关度，共 {len(scored)} 个）："]
+        for _score, item in scored[:limit]:
+            desc = re.sub(r"\s+", " ", item.get("description") or "").strip()
+            if len(desc) > 70:
+                desc = desc[:67] + "…"
+            lines.append(f"- {item['name']}（{item['title']}）：{desc or '（无描述）'}")
+        lines.append("用 skill_help(\"技能名\") 加载它的工具与完整用法。")
+        return "\n".join(lines)
 
     @staticmethod
     def _trigger_hint(entry: dict) -> str:

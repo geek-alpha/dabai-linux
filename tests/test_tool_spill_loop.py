@@ -49,6 +49,13 @@ def _spill_files():
 
 def _isolate(monkeypatch, tmp_path):
     monkeypatch.setattr(M, "_TOOL_SPILL_DIR", tmp_path)
+    # 明确关掉「按活动任务归属」：真实机器上可能真有未关闭的任务，
+    # spill 会被转进 data/task_context/<tid>/spill，用例就依赖了全局数据（时绿时红）。
+    try:
+        from harness import task_context as tc
+        monkeypatch.setattr(tc, "spill_home", lambda default_dir: (str(default_dir), None))
+    except Exception:
+        pass
 
 
 def test_read_tool_result_never_becomes_pointer(monkeypatch, tmp_path):

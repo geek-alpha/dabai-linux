@@ -29,6 +29,10 @@ SPEC_MD = "SPEC.md"
 # 单次注入的字符上限（超限截断——注入越长越费 token，宁可让模型主动再问一次）
 DEFAULT_BUDGET = 6000
 
+# 同一模块连续验收失败到这次数就熔断：继续原样重试只是在烧 token，
+# 真正的瓶颈通常是思路错了（接口设计/依赖假设），必须停下来换方向。
+FAIL_STREAK_LIMIT = 3
+
 # 模块类别与构建顺序：数据 → 核心 → 接口 → 界面 → 测试 → 文档
 KIND_ORDER = ("data", "core", "api", "ui", "test", "doc")
 KIND_TITLE = {
@@ -320,6 +324,7 @@ def _matrix(spec: dict) -> dict:
         "features_no_acceptance_ids": [f["id"] for f in no_acc],
         "dangling_module_refs": dangling,
         "bad_deps": bad_deps,
+        "blocked_ids": [m.get("id") for m in mods if m.get("status") == "blocked"],
         "coverage": round(100.0 * len(verified) / len(feats), 1) if feats else 0.0,
     }
 
@@ -339,6 +344,8 @@ def _render_matrix(spec: dict, m: dict = None) -> str:
         lines.append(f"🚫 悬空模块引用：{', '.join(m['dangling_module_refs'])}")
     if m["bad_deps"]:
         lines.append(f"🚫 无效依赖：{', '.join(m['bad_deps'])}")
+    if m["blocked_ids"]:
+        lines.append(f"🚫 已熔断（连续验收失败，需换思路后显式重开）：{', '.join(m['blocked_ids'])}")
     return "\n".join(lines)
 
 
@@ -373,14 +380,36 @@ def _deps_done(spec: dict, mod: dict) -> bool:
 
 
 def _ready_modules(spec: dict) -> list:
-    """就绪 = 自身未完成且依赖全部完成（按构建顺序返回）。"""
+    """就绪 = 自身未完成、未被熔断且依赖全部完成（按构建顺序返回）。
+
+    熔断（blocked）的模块不自动回流：它需要先换思路，再由人/模型显式
+    project_next(module_id=...) 重开，否则「失败→重试→再失败」会无限循环。
+    """
     out = []
     for m in spec.get("modules", []):
-        if m.get("status") in ("done", "verified"):
+        if m.get("status") in ("done", "verified", "blocked"):
             continue
         if _deps_done(spec, m):
             out.append(m)
     return out
+
+
+def _missing_module_files(mod: dict, pdir: str) -> list:
+    """模块声明产出的文件里，磁盘上不存在或为空的那部分。
+
+    验收的最低门槛是「东西真的在」：evidence 是自由文本，写一句「已完成」
+    也能过，而文件系统不会撒谎。空文件同样算缺失——建个空壳不算实现。
+    """
+    missing = []
+    for rel in mod.get("files") or []:
+        rel = str(rel)
+        p = os.path.join(pdir, rel.replace("/", os.sep))
+        try:
+            if not os.path.isfile(p) or os.path.getsize(p) == 0:
+                missing.append(rel)
+        except OSError:
+            missing.append(rel)
+    return missing
 
 
 def _module_ctx(spec: dict, mod: dict, budget: int = DEFAULT_BUDGET) -> str:
@@ -533,14 +562,28 @@ def project_next(args: dict) -> str:
         mod = _find_module(spec, mid)
         if not mod:
             return _err(f"没有模块 {mid}。现有模块：{', '.join(m['id'] for m in spec['modules'])}")
+        if mod.get("status") == "blocked":
+            # 显式点名 = 我已经决定换思路继续，解除熔断并清零计数。
+            mod["status"] = "doing"
+            mod["fail_streak"] = 0
+            mod["reflection"] = ""
+            _log(spec, "unblock", mid)
     else:
         ready = _ready_modules(spec)
         if not ready:
-            pending = [m["id"] for m in spec["modules"] if m.get("status") not in ("done", "verified")]
-            if not pending:
+            blocked = [m["id"] for m in spec["modules"] if m.get("status") == "blocked"]
+            pending = [m["id"] for m in spec["modules"]
+                       if m.get("status") not in ("done", "verified", "blocked")]
+            if not pending and not blocked:
                 return f"🎉 全部模块已完成。\n{_render_matrix(spec)}"
-            return (f"🚫 没有就绪模块（依赖未完成）：{', '.join(pending)}\n"
-                    f"先用 project_matrix 看全局，优先完成被依赖的模块。")
+            lines = []
+            if pending:
+                lines.append(f"🚫 没有就绪模块（依赖未完成）：{', '.join(pending)}")
+            if blocked:
+                lines.append(f"🚫 已熔断：{', '.join(blocked)}（连续验收失败，换思路后 "
+                             f"project_next(module_id=...) 显式重开）")
+            lines.append("先用 project_matrix 看全局，优先完成被依赖的模块。")
+            return "\n".join(lines)
         mod = ready[0]
     if mod.get("status") == "todo":
         mod["status"] = "doing"
@@ -587,7 +630,19 @@ def project_verify(args: dict) -> str:
     ev = evidence[:600]
     touched = [feat] if feat else [f for f in spec["features"] if f.get("module") == mid]
 
+    # PASS 之前先核文件：evidence 可以写得像模像样，但「模块声明的产出文件」
+    # 是磁盘事实。缺文件/空文件直接拒绝，避免「一句话项目」验收表全绿、实际没东西。
+    if not failed:
+        missing = _missing_module_files(mod, pdir)
+        if missing:
+            return (f"🚫 {mid} 不能记为通过：模块声明的产出文件不存在或为空——"
+                    f"{', '.join(missing)}\n"
+                    "先把文件真正写出来（空文件不算实现）；如果你把实现放到了别的路径，"
+                    "先更新 spec.json 里该模块的 files 再验收。")
+
     if failed:
+        streak = int(mod.get("fail_streak") or 0) + 1
+        mod["fail_streak"] = streak
         for f in touched:
             if f.get("status") == "verified":
                 f["status"] = "doing"
@@ -597,8 +652,19 @@ def project_verify(args: dict) -> str:
         refl = _reflect(spec, mod, evidence, _s(args.get("reflection")))
         mod["reflection"] = refl
         _log(spec, "verify_fail", f"{mid} {'/'.join(f['id'] for f in touched)}")
+        if streak >= FAIL_STREAK_LIMIT:
+            # 熔断：连续失败说明当前思路不成立，再重试只是重复烧钱。
+            mod["status"] = "blocked"
+            _save_spec(pdir, spec)
+            return (f"🚫 {mid} 已连续 {streak} 次验收失败，已熔断（status=blocked）。\n"
+                    f"{refl}\n"
+                    "现在停止盲目重试：① 只回到第一条报错定位根因；"
+                    "② 换实现方案或缩小范围（必要时改 spec 的模块 files/验收标准）；"
+                    "③ 确认要重开后显式 project_next(module_id=\"" + mid + "\") "
+                    "解除熔断（失败计数清零）。")
         _save_spec(pdir, spec)
-        return (f"🚫 {mid} 验收未通过（状态回退 doing，已记录反思）\n{refl}\n"
+        return (f"🚫 {mid} 验收未通过（状态回退 doing，已记录反思，"
+                f"连续失败 {streak}/{FAIL_STREAK_LIMIT}）\n{refl}\n"
                 f"提示：修完只重跑本模块验收，不要重跑全项目。")
 
     for f in touched:
@@ -606,6 +672,7 @@ def project_verify(args: dict) -> str:
         f["evidence"] = ev
     remaining = [f for f in spec["features"] if f.get("module") == mid and f.get("status") != "verified"]
     mod["status"] = "doing" if remaining else "done"
+    mod["fail_streak"] = 0
     mod["evidence"] = ev
     mod["reflection"] = ""
     _log(spec, "verify_pass", f"{mid} {'/'.join(f['id'] for f in touched)}")

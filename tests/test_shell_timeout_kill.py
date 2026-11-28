@@ -39,6 +39,8 @@ def _strays(marker: str = _MARK) -> list:
 @pytest.fixture(autouse=True)
 def _cleanup():
     yield
+    if not POSIX:
+        return          # Windows 上没有 pkill/pgrep，清理动作本身会炸
     subprocess.run(["pkill", "-9", "-f", _MARK], capture_output=True)
     subprocess.run(["pkill", "-9", "-f", "sleep 4242"], capture_output=True)
 
@@ -67,6 +69,7 @@ def test_finished_command_returns_without_waiting_for_pipe_holder():
     assert "后台进程持有输出管道" in out, f"应提示残留后台进程：{out}"
 
 
+@pytest.mark.skipif(not POSIX, reason="POSIX shell 语法 + 进程组语义")
 def test_cancel_kills_process():
     async def scenario():
         task = asyncio.create_task(shell_impl.shell_run(

@@ -16,6 +16,7 @@ import argparse
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
@@ -25,6 +26,7 @@ HORIZON = BASE / "long_horizon.json"
 DRAFTS = BASE / "data" / "learn_drafts.json"
 LESSON_STATE = BASE / "data" / "lesson_state.json"
 LESSON_ARCHIVE = BASE / "harness_task_memory.archive.json"
+EXPOSURE = BASE / "data" / "gene_exposure.jsonl"
 
 
 
@@ -87,6 +89,31 @@ def lifecycle():
     return stale, archived
 
 
+def lesson_hits(days: int = 30) -> int:
+    """近 N 天真正被注入过 prompt 的教训条数（命中率分子）。
+
+    为什么要看命中而不是只看总数：经验库越写越厚，但只有「被检索到并进 prompt」
+    的才可能影响行为。命中长期为 0 说明写入端在自嗨，该调整注入判据而不是继续加条目。
+    """
+    cutoff = time.time() - max(1, int(days)) * 86400
+    keys = set()
+    try:
+        lines = EXPOSURE.read_text(encoding="utf-8").splitlines()[-5000:]
+    except Exception:
+        return 0
+    for ln in lines:
+        try:
+            row = json.loads(ln)
+            if float(row.get("ts") or 0) < cutoff:
+                continue
+            for k in row.get("keys") or []:
+                if isinstance(k, str) and k.startswith("lesson:"):
+                    keys.add(k)
+        except Exception:
+            continue
+    return len(keys)
+
+
 def projects():
     data = _load_json(HORIZON, {})
     if not isinstance(data, dict):
@@ -108,6 +135,7 @@ def collect():
         "drafts": draft_count(),
         "stale": lifecycle()[0],
         "archived": lifecycle()[1],
+        "lesson_hits_30d": lesson_hits(30),
         "progress": [
             {"id": p.get("id"), "pct": p.get("progress", 0), "next": p.get("next", "")}
             for p in active
@@ -131,7 +159,7 @@ def cmd_report(as_json=False):
     print("【自我记账】")
     print(f"  规则区    {r['chars']} 字符 / {r['clauses']} 块"
           f"（{tag}，target {r['target']}，healthy {r['healthy']}）{over}")
-    print(f"  经验库    {d['lessons']} 条")
+    print(f"  经验库    {d['lessons']} 条（近 30 天注入过 {d['lesson_hits_30d']} 条，含已归档）")
     print(f"  长期事业  {d['active']} 项进行中 / 共 {d['projects']} 项")
     for p in d["progress"]:
         print(f"            - {p['id']} {p['pct']}% → {str(p['next'])[:40]}")

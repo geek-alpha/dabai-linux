@@ -183,3 +183,32 @@ def test_conviction_block_injects_what_it_logs(monkeypatch):
         pytest.skip("无信条，注入段为空")
     n_lines = sum(1 for l in block.split("\n") if l.startswith("- "))
     assert n_lines >= len(got[0]), "埋点的信条必须都真的注入了"
+
+
+def test_cap_one_follows_context_not_newest(monkeypatch, tmp_path):
+    """线上 cap=1：唯一槽位不许被新近位吃掉，否则条件激活整个失效。
+
+    背景（2026-11-24 实测）：fresh=2 + cap=1 时 head 独占全窗，排好序的 rest 被 [:cap]
+    切掉，CSS/代理/汉化/pytest/ESP32 五个话题拿到的都是同一条最新教训——bench 用 cap=6
+    全绿，线上 cap=1 等于没接。
+    """
+    gf = _load_gf(tmp_path / "stats.json")
+    monkeypatch.setattr(agent, "_gene_mod", lambda: gf)
+    monkeypatch.setattr(agent, "_gene_round", lambda: 1)  # 非配额轮，只验相关性
+    items = ["最新但无关的教训", "ESP32 串口烧录后别只看 FLASH_EXIT=0", "CSS 颜色要看计算值"]
+    assert agent._gene_pick(items, 1, ctx="ESP32 板子烧录失败") == ["ESP32 串口烧录后别只看 FLASH_EXIT=0"]
+
+
+def test_cap_one_explores_on_quota(monkeypatch, tmp_path):
+    """cap=1 放不下独立探索位，改按轮次配额：第 N 轮必须注入一条未命中基因。
+
+    不留探索位的话相关度最高的那条恒在场，其余永远拿不到验证机会，效应估不出。
+    """
+    gf = _load_gf(tmp_path / "stats.json")
+    gf.save_stats({})
+    monkeypatch.setattr(agent, "_gene_mod", lambda: gf)
+    items = ["无关 A", "无关 B", "ESP32 烧录要看 hash"]
+    monkeypatch.setattr(agent, "_gene_round", lambda: 1)
+    assert agent._gene_pick(items, 1, ctx="ESP32 烧录失败")[0].startswith("ESP32")
+    monkeypatch.setattr(agent, "_gene_round", lambda: 0)
+    assert agent._gene_pick(items, 1, ctx="ESP32 烧录失败")[0] == "无关 A"

@@ -1721,6 +1721,83 @@ def _max_tool_rounds() -> int:
     return max(v, 0)
 
 
+def _repair_limit() -> int:
+    """修复闭环最大返工轮数（settings.json -> agent.repair_max_attempts）。
+
+    默认 2，0 表示关闭。上限存在的意义：返工是「给模型一次把红测试改绿」的机会，
+    不是无限重试——同一处失败反复改不动时，继续烧轮次不如停下给结构化诊断。
+    """
+    try:
+        from harness.delivery import DEFAULT_REPAIR_ATTEMPTS as _default
+    except Exception:
+        _default = 2
+    try:
+        v = int(load_config().get("agent", {}).get("repair_max_attempts", _default))
+    except Exception:
+        v = _default
+    return max(v, 0)
+
+
+def _plan_gate_on() -> bool:
+    """大任务规划闸门开关（settings.json -> agent.plan_gate，默认开启）。
+
+    开启后，大任务的第一笔写操作会被拦一次，要求先把目标/步骤/验收落盘；
+    模型重试同一操作即放行，不会卡死。
+    """
+    try:
+        return bool(load_config().get("agent", {}).get("plan_gate", True))
+    except Exception:
+        return True
+
+
+def _e2e_nudge_on() -> bool:
+    """大任务缺端到端回执时是否催跑一次真实入口（settings.json -> agent.e2e_nudge，默认开）。"""
+    try:
+        return bool(load_config().get("agent", {}).get("e2e_nudge", True))
+    except Exception:
+        return True
+
+
+def _with_project_root(tool_name: str, arguments):
+    """相对路径默认落到当前项目根。
+
+    「进入项目」不能只是注入一段纪律：不给工具补根，模型忘了传 root 时
+    文件就写到大白自己的目录里了。显式传了 root 的一律不动。
+    """
+    try:
+        from harness.project_session import with_root
+        return with_root(tool_name, arguments)
+    except Exception:
+        return arguments
+
+
+def _task_verify_cmd() -> str:
+    """当前任务登记的验收命令；读不到就返回空串。
+
+    有了它，催跑端到端时不用泛泛说「跑一次真实入口」，可以直接点名
+    「跑 pytest -q / npm test」——命令越具体，模型越不会用一句「已验证」糊过去。
+    """
+    try:
+        from harness import task_context
+        task = task_context.current_task() or {}
+        return str(task.get("verify") or "").strip()[:300]
+    except Exception:
+        return ""
+
+
+def _auto_rollback_on_syntax() -> bool:
+    """语法级失败后是否自动回滚到轮前快照（默认开启）。
+
+    只回滚语法/编译错误：这类失败一定是本轮把代码写坏了，回滚不会误删正确成果；
+    测试失败可能是仓库既有的红，回滚会把改对的文件一起抹掉，所以不做。
+    settings.json -> agent.auto_rollback_on_syntax 可关闭。
+    """
+    try:
+        return bool(load_config().get("agent", {}).get("auto_rollback_on_syntax", True))
+    except Exception:
+        return True
+
+
 def _repeat_guard_limit() -> int:
     """读取死循环防护阈值（settings.json -> agent.repeat_guard_rounds，默认 10）。"""
     try:
@@ -2015,6 +2092,52 @@ def _edit_targets_of(tool_name: str, arguments) -> list:
     return _dedup_spans(out)
 
 
+def _blind_block_of(tool_name: str, arguments, read_spans: dict):
+    """行号模式的盲改拦截判据：返回 (文件, 起, 止) 或 None。
+
+    为什么只拦行号模式：文本模式（old/new 逐字符匹配）自带保护——old 对不上
+    工具就报错，改不到不存在的代码。行号模式没有任何保护，行号一错就静默改到
+    相邻的代码上，而错位的改动能成功通过语法检查，这是最难事后发现的那类破坏。
+
+    只拦「没读过」：读过再改是正常流程，拦它等于给每一步都加一次往返。
+    """
+    if tool_name != "code_edit" or not isinstance(arguments, dict):
+        return None
+    # edits 数组任意一项带行号就走行号语义（主参数行号另算，两者取先命中）。
+    for f, s, e in _edit_targets_of(tool_name, arguments):
+        if s is None:
+            continue
+        if not _span_covered(read_spans.get(f) or [], s, e):
+            return f, s, e
+    return None
+
+
+_BLIND_BLOCK_CONTEXT = 6
+
+
+def _peek_span(path: str, start: int, end, ctx: int = _BLIND_BLOCK_CONTEXT) -> str:
+    """读出目标区间前后几行的真实内容，用于拦截时把现场递给模型。
+
+    只回一句「你没读过」不够：模型得再发一次读、再发一次改，两轮往返全花在
+    同一个错上。把真实内容一起回去，它当场就能判断行号对不对、要改的代码是不是
+    还在原来那几行——一次往返解决。
+    """
+    try:
+        lo = max(1, int(start) - ctx)
+        hi = int(end) + ctx if end is not None else int(start) + ctx
+    except (TypeError, ValueError):
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return ""
+    if lo > len(lines):
+        return f"（文件只有 {len(lines)} 行，第 {lo} 行已越界）"
+    hi = min(hi, len(lines))
+    return "\n".join("%5d| %s" % (i, lines[i - 1]) for i in range(lo, hi + 1))
+
+
 def _span_covered(reads: list, start, end) -> bool:
     """编辑范围是否落在已读范围内（reads 非空 = 该文件此前读过）。
 
@@ -2060,6 +2183,42 @@ def _injected_code_lines(tool_name: str, arguments) -> list:
         if isinstance(ed, dict):
             chunks.append(str(ed.get("new") or ""))
     return "\n".join(chunks).splitlines()
+
+
+def _edit_symbol_chunks(tool_name: str, arguments) -> list:
+    """编辑类调用 → [(旧文本, 新文本)]，供符号级影响面使用。
+
+    只取「改」语义的片段：code_append / code_create_file 注入的全是新定义，
+    本来就不存在「谁在调用它」，纳入只会产生同名函数的噪音提醒。
+    """
+    if not isinstance(arguments, dict):
+        return []
+    if tool_name == "code_patch":
+        old, new = [], []
+        for ln in str(arguments.get("patch") or "").splitlines():
+            if ln.startswith("+++") or ln.startswith("---"):
+                continue
+            if ln.startswith("+"):
+                new.append(ln[1:])
+            elif ln.startswith("-"):
+                old.append(ln[1:])
+        return [("\n".join(old), "\n".join(new))] if (old and new) else []
+    if tool_name != "code_edit":
+        return []
+    out = []
+    old = str(arguments.get("old") or arguments.get("old_text")
+              or arguments.get("old_string") or "")
+    new = str(arguments.get("new") or "")
+    if old or new:
+        out.append((old, new))
+    for ed in (arguments.get("edits") or []):
+        if not isinstance(ed, dict):
+            continue
+        o = str(ed.get("old") or ed.get("old_text") or ed.get("old_string") or "")
+        n = str(ed.get("new") or "")
+        if o or n:
+            out.append((o, n))
+    return out
 
 
 def _comment_stats(lines: list) -> tuple:
@@ -2331,6 +2490,32 @@ def _save_plan_miss_state(sid, streak, armed) -> None:
 # 规则区「改完就验」这条抽象要求改不动行为，得在模型刚改完的那一刻给事实反馈。
 _VERIFY_EDIT_TOOLS = {"code_edit", "code_create_file", "code_append"}
 _VERIFY_TOOLS = {"code_verify", "code_test", "code_smoke"}
+# 交付契约覆盖的写工具：比「改码轮验证提示」的集合更宽——技能文件写入同样落盘，
+# 也必须走验证提示 / 独立复核 / 自动任务。preview/dry_run 不写盘，不算改动。
+_DELIVERY_EDIT_TOOLS = set(_VERIFY_EDIT_TOOLS) | {
+    "code_patch", "apply_patch", "write_file", "file_write", "file_edit",
+    "skill_dev_write_file", "skill_dev_edit", "skill_dev_create",
+}
+
+
+def _is_edit_call(tool_name: str, arguments=None) -> bool:
+    """这次调用是否真的落盘。预览模式只出 diff，不改文件，不能算改动。
+
+    shell 写文件（重定向 / tee / sed -i / Set-Content）也要算：它同样改变磁盘，
+    却绕过了所有结构化写工具的验证提示与文件锁。
+    """
+    name = str(tool_name or "")
+    if name not in _DELIVERY_EDIT_TOOLS:
+        try:
+            from harness import shell_write
+            if shell_write.is_shell_tool(name):
+                return bool(shell_write.targets(shell_write.command_of(arguments)))
+        except Exception:
+            pass
+        return False
+    if isinstance(arguments, dict) and (arguments.get("preview") or arguments.get("dry_run")):
+        return False
+    return True
 # ---- 「预测落空」检查点：动手前那笔预测被现实打脸时的事实反馈 ----
 # 判据是 tools/predict.py verify 打出的 miss 行本身（id 前缀 + 「落空 ✗」），不是「这轮
 # 好像没写预测」这类软信号——后者没法证伪，也没法变成机器判据。为什么必须当场给：
@@ -2367,6 +2552,16 @@ _VERIFY_CMD_RE = re.compile(
     r"|cargo\s+(?:check|test|build)|go\s+(?:build|test|vet)"                       # Rust / Go
     r"|dotnet\s+build|godot\s+--headless)(?![A-Za-z0-9_])",
     re.I)
+
+
+def _task_ckpt_safe() -> dict:
+    """断点里的任务快照：有活动任务就带上 id 与 600 字摘要，续跑时不必靠猜。"""
+    try:
+        from harness import task_context as _tc
+        t = _tc.current_task() or {}
+        return {"id": t.get("id") or "", "digest": _tc.header_digest(600) if t else ""}
+    except Exception:
+        return {}
 
 
 def _is_verify_call(tool_name: str, arguments=None) -> bool:
@@ -3056,6 +3251,9 @@ _GENE_HOLDOUT_SEQ: int = int(time.time()) & 0xFFFF
 # 上一次曝光流水落盘的时刻：结局窗口的左端。终态事件只归到「它到达终态的那一轮」，
 # 窗口必须首尾相接——用固定轮长会把跨轮完成的长期任务漏掉。
 _GENE_LAST_TS: float = 0.0
+# 上一轮落盘时的 turn 字符串。用户下一条消息评价的是「上一轮注入的基因」，归因靠它指回去。
+# 只能由 flush 在写盘成功后推进：提前推进会把反馈挂到注入还没生效的轮次上，因果反向。
+_GENE_PREV_TURN: str = ""
 
 
 def _gene_round_reset() -> int:
@@ -3098,7 +3296,40 @@ def _gene_touch(pairs) -> None:
         pass
 
 
-def _gene_flush_exposure(metrics: dict | None = None) -> int:
+# 用户反馈判定词表。分三档而不是一刀切「好感」：纠正（我给的结论错了）与不满
+# （结论未必错、但结果没达成）对在场基因的指控强度不同，混成一列会互相稀释。
+_FB_CORRECTION = ("不对", "错了", "不是这样", "不是这个意思", "不是让你",
+                  "搞错了", "我说的是", "理解错", "看错", "弄错")
+_FB_NEGATIVE = ("还是不行", "又不行", "没生效", "不行", "挂了", "卡住",
+                "没反应", "没解决", "白做", "没有用", "没用上")
+_FB_POSITIVE = ("对了", "可以了", "好了", "行了", "搞定", "成了", "没错",
+                "不错", "挺好", "完美", "谢谢", "收到", "👍")
+
+
+def _user_feedback_signal(text) -> str:
+    """把用户一条消息判成对上一轮的评价：correction / negative / positive / ""（不判）。
+
+    只看开头 24 字——长消息的主体通常是新任务，对上一轮的表态只在开头；整条 ≤60 字
+    看全条，短消息里每个字都是态度。宁可返回空也不猜：空值不进统计，猜错会污染整列，
+    而这一列正是「检索准不准」唯一的判据来源。
+    """
+    try:
+        m = str(text or "").strip()
+        if not m:
+            return ""
+        head = m if len(m) <= 60 else m[:24]
+        if any(w in head for w in _FB_CORRECTION):
+            return "correction"
+        if any(w in head for w in _FB_NEGATIVE):
+            return "negative"
+        if any(w in head for w in _FB_POSITIVE):
+            return "positive"
+        return ""
+    except Exception:
+        return ""
+
+
+def _gene_flush_exposure(metrics: dict | None = None, feedback: str = "") -> int:
     """把本轮注入过的基因键写成一行曝光流水（一轮一行），返回写入行数。
 
     挂在 _record_turn_metrics 最前面——那是「本轮结束」的必经点，且在 tool_round
@@ -3106,6 +3337,10 @@ def _gene_flush_exposure(metrics: dict | None = None) -> int:
 
     metrics 是本轮结局标签（工具轮数/报错数/耗时 + 本轮到达终态的任务结局）：keys 只
     回答「谁在场」，配上结局才能问「它在场的那一轮，是变好了还是没变」。
+
+    feedback 是本轮用户消息对**上一轮**的评价（_user_feedback_signal 的产物）：过程量
+    不是结局——一轮调 40 次工具全失败和全成功在 metrics 里长得一样，而用户下一句「不对」
+    或「好了」是唯一直接指向「注入的教训有没有帮上忙」的信号。
     """
     if not _GENE_ROUND_KEYS:
         return 0
@@ -3114,8 +3349,15 @@ def _gene_flush_exposure(metrics: dict | None = None) -> int:
     mod = _gene_mod()
     if mod is None:
         return 0
-    global _GENE_LAST_TS
+    global _GENE_LAST_TS, _GENE_PREV_TURN
     now = time.time()
+    if feedback and _GENE_PREV_TURN and _GENE_PREV_TURN != turn:
+        # 归因写上一轮的 turn：本轮注入要到下次请求才可能生效，挂本轮等于把因果反着记。
+        # 拿不到上一轮 turn（首轮/进程刚重启）就不记——猜一个轮次比缺一条更难收拾。
+        # turn 是秒级时间戳：同一秒内跑完两轮时两轮同名，归因无法区分，同样不记。
+        metrics = dict(metrics or {})
+        metrics["user_feedback"] = feedback
+        metrics["user_feedback_on"] = _GENE_PREV_TURN
     try:
         # 窗口 = 上轮落盘时刻 → 现在。首轮没有上轮，退化成「本轮时长」而不是从 0 起算
         # ——从 0 起算会把历史上所有终态任务一次性算进本轮，那列结局就永久失真。
@@ -3133,6 +3375,7 @@ def _gene_flush_exposure(metrics: dict | None = None) -> int:
     if n:
         # 只有真写进去了才推进窗口：写盘失败时下次窗口自动扩大，宁可重收也不能漏。
         _GENE_LAST_TS = now
+        _GENE_PREV_TURN = turn
     return n
 
 
@@ -3260,22 +3503,62 @@ def _learn_tick(tool_rounds, tool_calls, tool_errors, err_names, user_msg, reply
         pass
 
 
-def _gene_pick(items: list, cap: int, fresh: int = 2) -> list:
-    """注入窗口选取：前 fresh 条保新近性（刚踩的坑立刻能用），其余按曝光升序补足。
+_GEN_EXPLORE_EVERY = 4  # cap 容不下独立探索位时的轮次配额：每 N 轮强制注入 1 条未命中基因
+
+
+def _gene_round() -> int:
+    """注入轮次代理：所有基因的累计 inject 之和。没有独立轮次文件时的最小可用计数。"""
+    try:
+        stats = _gene_mod().load_stats()
+        return sum(int(v.get("inject", 0)) for v in stats.values() if isinstance(v, dict))
+    except Exception:
+        return 0
+
+
+def _gene_pick(items: list, cap: int, fresh: int = 2, ctx: str = "") -> list:
+    """注入窗口选取：前 fresh 条保新近性，其余按「情境相关 → 曝光最少」补足，留 1 探索位。
 
     为什么不按命中降序：inject 记的是曝光次数（自变量），不是价值（因变量）。按曝光
     降序排会让已在窗口的 6 条永久霸占窗口，窗口外 54 条永远拿不到验证机会。最少曝光
     优先是自动轮换——每轮注入都 +1，下一轮自然轮到别的未验证基因。
+
+    为什么还要按情境：轮换只解决了「6 条霸占窗口」，没解决「每轮注入的 6 条与当前
+    话题无关」——库里 500 条教训随机取 6 条命中当前话题的概率极低，绝大部分注入是
+    噪音。相关度排序让窗口随话题变化，顺带产生「不相关就不在场」的天然缺席轮次。
+    为什么留 1 个探索位：全命时窗口会固定下来，恒在场又回来了，效应重新不可识别
+    （与 _gene_holdout 同一理由）。ctx 为空时本函数与旧实现逐项相等。
+
+    cap 放不下「新近位+探索位」时新近位让位（实测 2026-11-24：线上 cap=1 + fresh=2
+    使 head 独占全窗，条件激活排出的一切都被 [:cap] 切掉，与话题完全无关地恒返回最新
+    那条）。新近性只在 cap>=3 有余量时才保；cap 小的情况改用轮次配额探索，否则相关度
+    排序会让热门基因恒在场。
     """
     ls = [str(x) for x in (items if isinstance(items, list) else [])]
-    head, rest = ls[:fresh], ls[fresh:]
+    if not ls or cap <= 0:
+        return []
+    head_n = min(fresh, cap - 1) if cap >= 3 else 0
+    head, rest = ls[:head_n], ls[head_n:]
     mod = _gene_mod()
-    if mod is not None:
+    ordered = None
+    if mod is not None and ctx and rest:
         try:
-            rest = mod.order_by_exposure(rest)
+            hit, miss = mod.order_by_context(rest, ctx, corpus=ls)
+            room = max(0, cap - len(head) - 1)
+            if hit and miss and room > 0:
+                ordered = hit[:room] + miss[:1] + hit[room:] + miss[1:]
+            elif hit or miss:
+                ordered = hit + miss
+                if hit and miss and _gene_round() % _GEN_EXPLORE_EVERY == 0:
+                    ordered = miss[:1] + hit + miss[1:]
         except Exception:
-            pass
-    return (head + rest)[:cap]
+            ordered = None
+    if ordered is None and mod is not None:
+        try:
+            ordered = mod.order_by_exposure(rest)
+        except Exception:
+            ordered = None
+    return (head + (rest if ordered is None else ordered))[:cap]
+
 
 
 def _gene_holdout(items: list, cap: int) -> list:
@@ -3354,7 +3637,7 @@ def _clip_lesson(text, n: int = 150) -> str:
     return _clip(s, 120)
 
 
-def _harness_lessons_block(cap: int = 1) -> str:
+def _harness_lessons_block(cap: int = 1, ctx: str = "") -> str:
     """读 harness 经验库（跨任务踩坑记录），生成对话层可注入的经验段；无经验返回空串。
 
     背景（2026-09-12）：harness/tasks.py:732 的 _remember_lesson / _lessons_prompt 早已
@@ -3377,7 +3660,7 @@ def _harness_lessons_block(cap: int = 1) -> str:
         ls = data.get("lessons") if isinstance(data, dict) else None
         if not isinstance(ls, list) or not ls:
             return ""
-        pick = _gene_pick(ls, cap)
+        pick = _gene_pick(ls, cap, ctx=ctx)
         lines = "\n".join(f"- {_clip_lesson(x)}" for x in pick)
         _gene_touch([("lesson", str(x)) for x in pick])
         return ("【历史经验（此前踩过的坑/成功路径，来自 harness 经验库）】\n" + lines
@@ -4042,6 +4325,9 @@ class AIAgent:
         self._config: dict = {}
         self._all_tools: list = []
         self._base_tools: list = []  # 静态基础工具缓存（本地 + full 披露技能 + skill_help）
+        # 基础工具集对应的「项目上下文签名」（项目 id + 技能白名单）。进入/退出项目
+        # 会改变技能常驻集（project profile 的 skills_allow），签名一变就重建基础工具。
+        self._base_tools_key: tuple = ()
         self._local_tool_names: set = set()
         self._activated_skills: set = set()  # 渐进式披露：已通过 skill_help 按需加载的技能
         self._skill_last_used: dict = {}     # 技能最近使用时间（轮内上限淘汰用）
@@ -4105,6 +4391,9 @@ class AIAgent:
         self._read_files: set = set()      # 本进程读过的文件（归一化绝对路径）
         self._read_spans: dict = {}        # 文件 -> [(起, 止)]，止 None = 读到文件尾
         self._blind_edits = 0              # 本轮：目标范围没读过的编辑次数
+        # 被硬闸门拦下的盲改次数：跟 _blind_edits 分开记。因为拦截后该区间被登记为已读，
+        # 若只留 _blind_edits，拦得越成功这个数越小——指标会把「闸门有效」读成「行为变好」。
+        self._blind_blocks = 0
         self._edit_calls = 0               # 本轮：有明确目标的编辑次数（分母）
         self._blind_edit_note = None       # 本轮首条盲改 (工具, 文件, 起, 止)，未播报过
         self._read_files_sid = None        # 盘上状态所属 sid（重启接回用）
@@ -4152,6 +4441,7 @@ class AIAgent:
         local_tools = self._filtered_tools()
         self._all_tools = local_tools
         self._base_tools = list(local_tools)
+        self._base_tools_key = self._project_tools_key()
 
         # 记录本地工具名（用于路由执行）
         for t in local_tools:
@@ -4272,6 +4562,7 @@ class AIAgent:
             local_tools = self._filtered_tools()
             self._all_tools = local_tools
             self._base_tools = list(local_tools)
+            self._base_tools_key = self._project_tools_key()
             self._local_tool_names = {t["function"]["name"] for t in local_tools}
             # 重新应用已激活的技能（幂等：已注册的工具自动去重）
             for sname in self._ordered_active_skills():
@@ -4383,8 +4674,12 @@ class AIAgent:
             self._reset_read_edit_watch()
             # 重启后接回读过的文件集合：不接回则首次改文件全算盲改（假警报）。
             self._restore_read_edit()
-            if not self._base_tools:
+            # 项目切换 / 技能白名单变化：常驻技能集要跟着换，不能沿用上一个项目的
+            # 工具集（白名单外的 full 技能必须退出常驻）。签名不变时零磁盘 IO。
+            project_key = self._project_tools_key()
+            if not self._base_tools or self._base_tools_key != project_key:
                 self._base_tools = self._filtered_tools()
+                self._base_tools_key = project_key
             self._all_tools = list(self._base_tools)
             self._local_tool_names = {t["function"]["name"] for t in self._all_tools}
             for sname in self._ordered_active_skills():
@@ -4405,6 +4700,7 @@ class AIAgent:
             _clear_skills_state()
             if not self._base_tools:
                 self._base_tools = self._filtered_tools()
+                self._base_tools_key = self._project_tools_key()
             self._all_tools = list(self._base_tools)
             self._local_tool_names = {t["function"]["name"] for t in self._all_tools}
             logger.info("已重置会话技能激活集（基础工具 %d 个）", len(self._all_tools))
@@ -4975,6 +5271,12 @@ class AIAgent:
         gate = await self._gate_request(tool_name, arguments)
         if gate:
             return gate
+        # 「改前必读」硬闸门：行号模式的盲改不执行，直接把目标区间的真实现场递回去。
+        # 位置必须在真正执行之前：事后提示实测播报 236 次、盲改仍 249 次，
+        # 话说到时改动已经落盘，只能让人去修，挡不住那次损坏。
+        blind = self._blind_edit_gate(tool_name, arguments)
+        if blind:
+            return blind
         # 记录技能最近使用时间（轮内工具上限的 LRU 淘汰依据）
         try:
             from harness import get_harness
@@ -5115,6 +5417,20 @@ class AIAgent:
         两处各写一遍必然漂移。这里保留方法形式，调用点无需改动。
         """
         return tool_exec_config(tool_name)
+
+    def _project_tools_key(self) -> tuple:
+        """当前项目上下文里会影响「技能常驻集」的签名（项目 id + skills_allow）。
+
+        项目白名单会改变哪些 full 技能常驻，所以进入/退出项目后基础工具集必须重建；
+        用签名比较而不是每轮重建——load_local_tools 要读全部技能清单，不能白扫。
+        """
+        try:
+            from harness import project_session as _ps
+
+            ctx = _ps.context()
+            return (str(ctx.get("id") or ""), tuple(ctx.get("skills_allow") or []))
+        except Exception:
+            return ("", ())
 
     def _filtered_tools(self) -> list:
         """按执行者过滤工具清单：普通用户看不到管理员专属工具。
@@ -5414,6 +5730,45 @@ class AIAgent:
 
     # ---- 「改前必读」埋点：读过的范围登记 + 编辑目标覆盖判定 ----
 
+    def _blind_edit_gate(self, tool_name: str, arguments) -> Optional[str]:
+        """行号模式盲改的硬闸门：返回拦截文案（不执行），None = 放行。
+
+        为什么必须硬拦（不是再加一句提示）：实测 437 轮里 blind_hints 播报了 236 次，
+        blind_edits 仍然 249 次——两者几乎 1:1。告诉了还是照做，因为告得晚了：
+        提示到达时那次替换已经落盘，模型拿到的只是「你刚搞坏了什么」。
+
+        拦下来后把目标区间真实内容一起递回去（_peek_span）：只说「你没读过」会让模型
+        补一次读、再发一次改，两轮往返花在同一个错上；直接给现场能一次做完。
+
+        拦截同时登记该区间为已读：内容已经完整递给模型了（就是它要的那几行），
+        不登记的话它重发会被再拦一次，闸门变成死循环。登记也堵死了「重发即绕过」
+        的捷径——模型手里确实有了那几行，它现在是有据可依地改。
+        """
+        try:
+            hit = _blind_block_of(tool_name, arguments, self._read_spans)
+            if not hit:
+                return None
+            f, s, e = hit
+            body = _peek_span(f, s, e)
+            if not body:
+                # 文件读不了（已删/权限）就不拦：拦了也递不了现场，等于空拒。
+                return None
+            spans = self._read_spans.setdefault(f, [])
+            if (s, e) not in spans and len(spans) < 200:
+                spans.append((s, e))
+            self._read_files.add(f)
+            self._blind_blocks = int(getattr(self, "_blind_blocks", 0) or 0) + 1
+            where = (f"{s} 行" if (e is None or e == s)
+                     else f"{s}-{e} 行")
+            return (
+                f"⛔ 未执行：{Path(str(f)).name} 第 {where}按行号改，"
+                "但这段此前没读过（行号模式的保护全在行号对不对上，错位就会静默改坏相邻代码）。"
+                f"这是该处当前的**真实内容**：\n\n{body}\n\n"
+                "核对后重发这条改动（已把该区间登记为已读，重发不会再被拦）。")
+        except Exception:
+            # 闸门绝不能成为故障源：自身出错就放行，宁可漏拦不可停工。
+            return None
+
     def _watch_read_edit(self, tool_name: str, arguments) -> None:
         """登记读过的范围；编辑类调用判定「目标范围此前读过没有」。
 
@@ -5446,17 +5801,56 @@ class AIAgent:
                 self._edit_calls = int(getattr(self, "_edit_calls", 0) or 0) + 1
                 if not _span_covered(self._read_spans.get(f) or [], s, e):
                     self._blind_edits = int(getattr(self, "_blind_edits", 0) or 0) + 1
+                    # 按「有没有行号」拆开。闸门只负责带行号那类（无行号=文本模式或
+                    # code_patch，工具自身靠 old 逐字符匹配/patch 上下文兜底）。混在一个数里
+                    # 的后果是实测过的：闸门拦与不拦，blind_edits 都不动，指标永远证明不了效果。
+                    if s is None:
+                        self._blind_noline = int(getattr(self, "_blind_noline", 0) or 0) + 1
+                    else:
+                        self._blind_lineno = int(getattr(self, "_blind_lineno", 0) or 0) + 1
                     # 只记首条：一轮报一次就够（刷屏的提示会被忽略，同 plan_early_hint）
                     if getattr(self, "_blind_edit_note", None) is None:
                         self._blind_edit_note = (name, f, s, e)
+                # 影响面候选：本轮改过的 .py（新建文件没有调用方，不查）。
+                _imp = getattr(self, "_impact_files", None)
+                if _imp is None:
+                    _imp = self._impact_files = []
+                if (f.lower().endswith(".py") and name != "code_create_file"
+                        and f not in _imp):
+                    _imp.append(f)
+                # 符号级影响面：只有这次编辑真的改了 def/class 定义行才记，
+                # 纯实现改动不产生「调用方可能失效」的信号。
+                if f.lower().endswith(".py"):
+                    _syms = getattr(self, "_impact_symbols", None)
+                    if _syms is None:
+                        _syms = self._impact_symbols = {}
+                    try:
+                        from harness.symbol_index import changed_symbols
+                        _changed = []
+                        for _o, _n in _edit_symbol_chunks(name, arguments):
+                            _changed.extend(changed_symbols(_o, _n))
+                        if _changed:
+                            _bucket = _syms.setdefault(f, [])
+                            for _s in _changed:
+                                if _s not in _bucket and len(_bucket) < 8:
+                                    _bucket.append(_s)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
     def _reset_read_edit_watch(self) -> None:
         """每轮入口清零轮级计数（读过的范围不清——那是跨轮的事实）。"""
         self._blind_edits = 0
+        self._blind_blocks = 0
+        self._blind_lineno = 0
+        self._blind_noline = 0
         self._edit_calls = 0
         self._blind_edit_note = None
+        # 影响面提示：本轮改过的 .py 与「是否已播报」都按轮清零。
+        self._impact_files = []
+        self._impact_symbols = {}
+        self._impact_hint_done = False
         self._inject_lines = 0
         self._comment_lines = 0
         self._placeholder_comments = 0
@@ -5499,10 +5893,85 @@ class AIAgent:
             return ""
         self._blind_edit_note = None    # 一轮只报一次
         name, f, s, e = note
-        where = f"{s} 行" if (e is None or e == s) else f"{s}-{e} 行"
-        return (f"\n\n【改前必读】刚才 {name} 改的 {Path(str(f)).name} 第 {where}"
-                "此前没读过。先用 code_read 读回这一段核对现状——"
-                "盲改的代价不是重来，是把本来对的代码改坏。")
+        if s is None:
+            # 文本/patch 模式本来就没有行号（_edit_targets_of 给的是 (f, None, None)）。
+            # 印「第 None 行」既没说清位置，又把一个不存在的行号递回去当核对目标；
+            # 这类模式的保护在 old 逐字符匹配和 patch 上下文里，措辞得跟着换。
+            span, tail = "", "先用 code_read 读回这个文件核对现状——"
+        else:
+            span = f"第 {s}-{e} 行" if (e is not None and e != s) else f"第 {s} 行"
+            tail = "先用 code_read 读回这一段核对现状——"
+        return (f"\n\n【改前必读】刚才 {name} 改的 {Path(str(f)).name} {span}此前没读过。"
+                f"{tail}盲改的代价不是重来，是把本来对的代码改坏。")
+
+    def _impact_edit_hint(self) -> str:
+        """改了被别处 import 的 .py、却一轮没读调用方 → 提醒一次。
+
+        与「改前必读」分工：那个问「这段代码你看过吗」，这个问「依赖它的模块
+        还成立吗」。只提醒、不拦截——导入关系不等于真的调用了被改的函数，
+        纯内部实现改动本来就无需看调用方。
+        """
+        if getattr(self, "_impact_hint_done", False):
+            return ""
+        files = [f for f in (getattr(self, "_impact_files", None) or []) if f]
+        if not files:
+            return ""
+        self._impact_hint_done = True     # 一轮只报一次，查不到也不重试
+        try:
+            from harness.impact import importers, project_root
+        except Exception:
+            return ""
+        read = {os.path.normcase(str(x)) for x in (getattr(self, "_read_files", None) or [])}
+        syms_of = getattr(self, "_impact_symbols", None) or {}
+        try:
+            from harness.symbol_index import referencing_files
+        except Exception:
+            referencing_files = None
+        hits = []
+        for f in files[:3]:
+            try:
+                root = project_root(f)
+            except Exception:
+                root = os.path.dirname(os.path.abspath(str(f)))
+            target = ""
+            # 第一层：符号级。改了定义行才有的信息，比「整模块被谁 import」精确得多。
+            syms = syms_of.get(f) or []
+            if syms and referencing_files is not None:
+                self_key = os.path.normcase(os.path.abspath(str(f)))
+                seen = {self_key}      # 定义所在文件本身不算「调用方」
+                miss = []
+                for s in syms[:3]:
+                    try:
+                        refs = referencing_files(root, s)
+                    except Exception:
+                        refs = []
+                    for p in refs:
+                        np = os.path.normcase(p)
+                        if np in seen or np in read:
+                            continue
+                        seen.add(np)
+                        miss.append(p)
+                if miss:
+                    target = (f"{Path(str(f)).name} 的 {'/'.join(syms[:3])} ← "
+                              f"{', '.join(Path(p).name for p in miss[:3])}")
+            # 第二层：模块级兜底（改的是纯实现，符号没动，但依赖关系仍值得一看）。
+            if not target:
+                try:
+                    imps = importers(root, f)
+                except Exception:
+                    imps = []
+                miss = [p for p in imps if os.path.normcase(p) not in read]
+                if miss:
+                    target = (f"{Path(str(f)).name} ← "
+                              f"{', '.join(Path(p).name for p in miss[:3])}")
+            if target:
+                hits.append(target)
+        if not hits:
+            return ""
+        seg = "；".join(hits)
+        return ("\n\n【改动影响面】这些定义/模块被别处引用，但本轮还没读过使用方："
+                f"{seg}。如果改了签名/返回值/默认行为，先 code_search 符号名或 "
+                "code_read 调用点确认；纯内部实现改动可忽略。")
 
     def _plan_early_hint(self) -> str:
         """「本轮够多步却还没提清单」的事实反馈，只加给 LLM 那份结果。
@@ -5656,26 +6125,115 @@ class AIAgent:
             pass
 
 
+    def _is_big_turn(self) -> bool:
+        """按用户原话判定本轮是不是大任务（零额外 LLM，口径见 harness/plan_gate.py）。"""
+        try:
+            from harness.plan_gate import is_big_task
+            return is_big_task(getattr(self, "_turn_user_message", ""))
+        except Exception:
+            return False
+
+    def _plan_gate_reason(self, tool_name: str, arguments: dict) -> str:
+        """大任务的第一笔写操作先不执行：要求把「计划 + 验收」落盘。
+
+        只拦一次（重试即放行），原因：
+          · 任务工具未必加载，硬拦会死锁；
+          · 用户说「大任务」但实际只改一行时，不该被反复挡；
+          · 闸门要的是「先想清楚」，不是「不许动手」。
+        """
+        if getattr(self, "_plan_gate_blocked", False):
+            return ""
+        if not _plan_gate_on() or not self._is_big_turn():
+            return ""
+        try:
+            if not _is_edit_call(tool_name, arguments):
+                return ""
+        except Exception:
+            return ""
+        # 已经有一份带步骤与验收的任务 → 计划已落盘，放行。
+        try:
+            from harness import task_context as _tc
+            cur = _tc.current_task()
+        except Exception:
+            cur = None
+        if cur and (cur.get("steps") or []) and (cur.get("acceptance") or []):
+            return ""
+        self._plan_gate_blocked = True
+        self._plan_gate_hits = int(getattr(self, "_plan_gate_hits", 0) or 0) + 1
+        # 「从零做项目」不能走普通计划：一句话开写必然先有目录再补需求，
+        # 最后缺模块、缺验收。引到规格化构建（spec.json 是目录/接口的唯一真相源），
+        # 模块级并行与验收才有共同语言。
+        try:
+            from harness.plan_gate import is_build_task
+            _build = is_build_task(getattr(self, "_turn_user_message", ""))
+        except Exception:
+            _build = False
+        if _build:
+            return ("未执行：这是「从零做一个项目」级别的大任务，先建规格再动手。步骤：\n"
+                    "1) skill_help(skill_name=\"project_build\") 加载规格化构建流程；\n"
+                    "2) project_spec_init(idea=用户原话) 生成功能矩阵 F-xxx / 模块 M-xxx"
+                    "（spec.json 即目录结构与接口约定的唯一真相源）；\n"
+                    "3) project_next 取当前模块 → 只实现该模块 → 跑验收命令 → "
+                    "project_verify(module_id, evidence)；\n"
+                    "4) 模块多时 project_dispatch 按写集并行派发（写集相交自动跳过），"
+                    "主控统一跑真实验收。\n"
+                    "该技能不可用时退回 task_open(..., verify=验收命令, layout=目录/接口约定)。"
+                    "落盘后重试本次编辑——本闸门只拦一次。")
+        return ("未执行：这是个大任务，先把「交付契约」落盘再动手。请调用 "
+                "task_open(goal=用户目标, acceptance=[...], steps=[...], "
+                "verify=验收命令, layout=目录/接口约定)：\n"
+                "· acceptance：逐条可取证；\n"
+                "· verify：一条能直接跑出结果的命令（pytest / npm test / 脚本入口）；"
+                "用户没给就自己定一条，别留空；\n"
+                "· layout：目录/文件结构与关键接口签名——拆给子智能体并行时，"
+                "不共用这套约定必然对不上；\n"
+                "已有任务则用 task_step(verify=..., layout=...) 补写。"
+                "落盘后重试本次编辑即可。若本会话没有 task_open 工具，"
+                "或你确认这只是个小改动，直接重试本次编辑——本闸门只拦一次。")
+
     async def _supervised_tool(self, tool_name: str, arguments: dict,
                                timeout: Optional[float] = None) -> tuple:
         """经 harness 运行时监督执行工具（超时/计量/熔断）。返回 (result, success)。
 
         harness 不可用时退化为原有的 wait_for 超时行为。"""
+        # 项目上下文总线：先给路径类工具补项目根，再进闸门/锁/执行。
+        arguments = _with_project_root(tool_name, arguments)
+        # 大任务规划闸门：第一笔写操作先拦一次，要求先落盘计划与验收。
+        _gate = self._plan_gate_reason(tool_name, arguments)
+        if _gate:
+            return _gate, False
         runtime = _get_runtime()
-        if runtime is not None:
-            return await runtime.supervise_tool(
-                tool_name, lambda: self._execute_tool(tool_name, arguments),
-                timeout=timeout)
+
+        async def _exec():
+            if runtime is not None:
+                return await runtime.supervise_tool(
+                    tool_name, lambda: self._execute_tool(tool_name, arguments),
+                    timeout=timeout)
+            try:
+                result = await asyncio.wait_for(
+                    self._execute_tool(tool_name, arguments),
+                    timeout=timeout,
+                )
+                return result, True
+            except TimeoutError:
+                return f"工具 '{tool_name}' 执行超时（{timeout:.0f}s）", False
+            except Exception as e:
+                return f"工具 '{tool_name}' 执行失败: {e}", False
+
+        # 写操作与子智能体互斥：并发 worker 改同一文件时，后写会吃掉先写的成果。
+        # 等锁不超过工具自身超时（最多 60s），超时就明确报告「忙」，不无限挂住。
         try:
-            result = await asyncio.wait_for(
-                self._execute_tool(tool_name, arguments),
-                timeout=timeout,
-            )
-            return result, True
-        except TimeoutError:
-            return f"工具 '{tool_name}' 执行超时（{timeout:.0f}s）", False
-        except Exception as e:
-            return f"工具 '{tool_name}' 执行失败: {e}", False
+            from harness.file_lock import LockBusy, needs_lock, write_lock
+        except Exception:
+            return await _exec()
+        if not needs_lock(tool_name, arguments):
+            return await _exec()
+        try:
+            async with write_lock(tool_name, arguments, owner="main",
+                                  wait_timeout=min(60.0, timeout or 60.0)):
+                return await _exec()
+        except LockBusy as e:
+            return f"未执行：{e}。稍后重试，或换一个文件。", False
 
     async def _supervised_tool_stream(self, tool_name: str, arguments: dict):
         """带心跳的工具执行流：等待工具执行完毕，期间周期性产出 ToolCallProgress。
@@ -5691,6 +6249,9 @@ class AIAgent:
         cfg = self._tool_exec_config(tool_name)
         timeout = cfg["timeout"]
         heartbeat = cfg["heartbeat"]
+
+        # 必须在缓存键之前补根：否则 A 项目的 src/app.py 会命中 B 项目的缓存。
+        arguments = _with_project_root(tool_name, arguments)
 
         # 只读结果缓存：命中就跳过整个执行 + 心跳等待。
         # 模型重读同一文件是常态（eff_re_reads 有专门统计），文件没变时那一次
@@ -5967,6 +6528,29 @@ class AIAgent:
         await self._ensure_initialized()
         resume_ckpt = resume if isinstance(resume, dict) else None
         turn_user = self.user_id or "default"
+        # 轮级预算与交付契约：预算靠 token/墙钟/工具调用判定，契约记录改动与验证回执
+        self._current_turn_id = turn_id or f"turn-{int(time.time() * 1000)}"
+        # 轮级闸门状态：计划闸门只拦一次、端到端只催一次，均按轮清零。
+        # 用户原话留在实例上，供「大任务」判定（闸门/端到端验收共用同一口径）。
+        self._turn_user_message = str(message or "")
+        self._plan_gate_blocked = False
+        self._plan_gate_hits = 0
+        self._e2e_nudged = False
+        self._e2e_nudge_hits = 0
+        from harness import turn_budget as _turn_budget_mod, delivery as _delivery
+        _turn_budget = _turn_budget_mod.new_budget()
+        if resume_ckpt:
+            # 断点续跑：接着上一段的用量算。但若上一段正是「预算硬停」，
+            # 直接恢复会一进来就再次硬停——用户说「继续」却没得继续。
+            # 这种情况另开一段预算（上一段的成本已经落在上一轮指标里）。
+            try:
+                _turn_budget.restore(resume_ckpt.get("budget") or {})
+                if _turn_budget.state() == "hard":
+                    logger.info("断点来自预算硬停：为『继续』另开一段预算")
+                    _turn_budget = _turn_budget_mod.new_budget()
+            except Exception:
+                pass
+        stop_reason = ""  # 提前初始化：异常提前退出时指标仍可安全落盘
 
         # 用量统计配置（默认开启，提供方不支持时可运行时降级）
         usage_cfg = load_config().get("usage", {})
@@ -6158,7 +6742,16 @@ class AIAgent:
         except Exception:
             pass
 
-        # 有工具能力时才注入资源列表与切换说明（无工具时保持提示词轻量自然）
+        # 交付契约：工程模式下首次落盘改动会自动开一条 source=auto 的交付记录，
+        # 轮末有验证回执→验收通过；没有→留痕关闭，并在最终答复里标注「未验证」。
+        try:
+            _delivery.begin(self._current_turn_id, message,
+                            mode=locals().get("mode", ""),
+                            auto_task=(locals().get("mode") == "programming"))
+            if resume_ckpt:
+                _delivery.restore(self._current_turn_id, resume_ckpt.get("delivery") or {})
+        except Exception:
+            pass
         # 注意：各工具的详细用法已迁移为「渐进式披露技能」，说明由 harness 片段按需注入
         if tools:
             agent_rules = (
@@ -6228,11 +6821,11 @@ class AIAgent:
         # 断点直接落在第 0 条，跨轮可复用 0 字符。改放易变尾巴（见下方 tail）。
         #
         # 附带教训（2026-09-11）：改完这里后连续 3 轮「验证数据毫无变化」——
-        # 因为 settings.json 的 harness.core_autorestart 是 false，核心代码改动
-        # 只记日志不重启，**改完了 ≠ 改生效了**。该开关至今仍是 false（2026-09-20
-        # 核实 settings.json；置 true 会腰斩执行中的对话轮，是有意留着的），所以
-        # 核心文件改完必须手动重启。验证前先跑 tools/reload_check.py，它的判据是
-        # 守护落盘的已加载快照 data/hot_reload_state.json（不是进程启动时间——
+        # 当时 settings.json 的 harness.core_autorestart 是 false，核心代码改动只记日志
+        # 不重启，**改完了 ≠ 改生效了**。现该开关为 true（2026-11-25 核实），但自动重启
+        # 会推迟到「本轮对话/子智能体收尾」（hot_reload.RESTART_DEFER_MAX=2h），于是仍有
+        # 几分钟到几小时的窗口里「磁盘变了、内存没变」。验证前先跑 tools/reload_check.py，
+        # 它的判据是守护落盘的已加载快照 data/hot_reload_state.json（不是进程启动时间——
         # 自动重启走 os.execv 自替换，PID 与 starttime 都冻结在创建时刻）。
         try:
             harness_extras = get_harness_prompt_extras(self._activated_skills)
@@ -6425,17 +7018,19 @@ class AIAgent:
         # 纯观测：只记下标，不参与消息构造，标错了也只会让标签不准。
         _seg_marks = {"sys": 0}
         if ctx is not None:
-            # 缓存友好排布：静态大前缀 → 长期摘要 → 常驻记忆 → 短期窗口 → 易变尾巴。
+            # 缓存友好排布：静态大前缀 → 短期窗口 → 易变尾巴（长期摘要 / 常驻记忆 / 动态块）。
             #
             # ⚠ 顺序不是审美问题，是命中率问题：提供方按「请求前缀」逐字节匹配缓存，
             # **任何位置的内容变化都会让其后的全部内容失效**。而 mode_msg（模式姿态块，
             # 工程模式才有）、dynamic_status（形象/场景/音乐/动作/在播视频）、
             # recall_block（按当前消息检索）、work_block（最近一次工具执行摘要）
-            # 这四块**每轮都可能变**——它们一旦排在 history 之前，每轮都会把整个
+            # 这几块**每轮都可能变**——它们一旦排在 history 之前，每轮都会把整个
             # history 作废。移到 history 之后，变化只报废它自己。
-            _seg_marks["memory"] = len(messages)
-            if ctx.get("memory_block"):
-                messages.append({"role": "system", "content": ctx["memory_block"]})
+            #
+            # ⚠ 常驻记忆（memory_block）原先排在这里，是最后一个漏网的易变块：实测
+            # 120 轮断 18 次（每 6.7 轮变一次），每次把它后面整段 history 连同后续
+            # 全部 LLM 调用重付全价，累计白烧 8,209,766 字符——超过所有 history
+            # 断点的总和。它自己只有几百字符，为它的更新报废几万字符历史极不划算。
             _seg_marks["history"] = len(messages)
             messages.extend(self._stable_history_messages(ctx.get("history") or []))
             # ---- 易变尾巴（必须排在 history 之后）----
@@ -6447,12 +7042,15 @@ class AIAgent:
             _seg_marks["summary"] = len(messages)
             if ctx.get("summary_block"):
                 messages.append({"role": "system", "content": ctx["summary_block"]})
+            _seg_marks["memory"] = len(messages)
+            if ctx.get("memory_block"):
+                messages.append({"role": "system", "content": ctx["memory_block"]})
             # 顺序按「稳定度递减」：越稳定的越靠前，变化时只报废它后面的。
             # harness_extras（技能激活才变）→ mode_msg（模式切换才变）
             # → dynamic_status（每轮可能变）→ recall/work（每轮都变）
             if harness_extras:
                 messages.append({"role": "system", "content": harness_extras})
-            _lessons_block = _harness_lessons_block()
+            _lessons_block = _harness_lessons_block(ctx=message)
             if _lessons_block:
                 messages.append({"role": "system", "content": _lessons_block})
             _longterm_block = _harness_longterm_block()
@@ -6538,7 +7136,7 @@ class AIAgent:
                     messages.append(mm)
             if harness_extras:
                 messages.append({"role": "system", "content": harness_extras})
-            _lessons_block = _harness_lessons_block()
+            _lessons_block = _harness_lessons_block(ctx=message)
             if _lessons_block:
                 messages.append({"role": "system", "content": _lessons_block})
             _longterm_block = _harness_longterm_block()
@@ -6639,6 +7237,10 @@ class AIAgent:
         # 采集代码留成了死代码）。现在接到 turn_metrics：纯记录、不干预行为。
         # 没有它，「提示词改得对不对」就无从判断——这是评估优化效果的前提。
         eff_start = time.monotonic()
+        # 时间归属三分解：一轮 = LLM 往返 + 工具执行 + 本地开销（差额）。
+        # 三者可加，缺任一个，"慢"就只能靠猜是模型慢还是工具慢。
+        eff_llm_ms = 0.0        # 本轮所有 LLM 往返净耗时（含流式消费，全分支覆盖）
+        eff_tool_ms = 0.0       # 本轮工具执行 wall time（并行时只算一次，不叠加）
         eff_tool_calls = 0
         eff_truncations = 0
         eff_re_reads = 0        # 轮内重复（同一轮里同样的调用出现第二次）
@@ -6661,8 +7263,10 @@ class AIAgent:
         # blind_edits/edit_calls = 本轮「改的目标范围此前没读过」的次数 / 有明确目标的编辑次数。
         # 口径 = 本进程窗口：重启后 _read_files 为空，此时改文件在本进程视角下确实是盲改。
         eff_blind_edits = 0
+        eff_blind_blocks = 0   # 行号盲改被硬闸门拦下的次数（拦截与「行为变好」必须分开看）
         eff_edit_calls = 0
         eff_blind_hints = 0   # 盲改即时反馈的出口计数（0 = 机制没接线，不是行为变好了）
+        eff_impact_hints = 0  # 影响面提示的出口计数（同口径：0 = 没接线）
         eff_script_names: list = []  # 本轮 shell 跑过的 .py 脚本名（准则段埋点）
         # 工具名级明细：只有次数时，106 次报错分不清是哪个工具、哪类错，
         # 「教训写入之后同类错误还犯不犯」就无从对比。纯观测，不干预行为。
@@ -6738,6 +7342,9 @@ class AIAgent:
                     "current_anim": current_anim,
                     "record_history": record_history,
                     "proactive": proactive,
+                    "budget": getattr(_turn_budget, "used", lambda: {})(),
+                    "delivery": _delivery.snapshot(self._current_turn_id),
+                    "task": _task_ckpt_safe(),
                 })
             except Exception as e:
                 logger.warning(f"保存对话轮断点失败: {e}")
@@ -6780,6 +7387,9 @@ class AIAgent:
                     "current_anim": current_anim,
                     "record_history": record_history,
                     "proactive": proactive,
+                    "budget": getattr(_turn_budget, "used", lambda: {})(),
+                    "delivery": _delivery.snapshot(self._current_turn_id),
+                    "task": _task_ckpt_safe(),
                 }
                 await asyncio.to_thread(save_turn_checkpoint, turn_user, cp)
             except Exception as e:
@@ -6810,6 +7420,12 @@ class AIAgent:
         # 长短污染的总体命中率——短轮次永远显得比长轮次差，无法横向对比。
         first_miss = -1
         usage_emitted = False
+        # 时间构成（纯观测）：ttft = 请求发出 → 首块到达（prefill + 排队），
+        # gen = 首块 → 流结束（输出生成）。一次往返慢到底该砍输入还是砍输出，
+        # 只有这两个数能判；只看总时长永远分不清。
+        sum_ttft_ms = 0.0
+        sum_gen_ms = 0.0
+        timed_calls = 0
         def _accumulate_usage(u, usage_obj):
             """累计一次 LLM 调用的用量与 Δ 归因（纯观测，不参与决策）。
 
@@ -6836,6 +7452,10 @@ class AIAgent:
             sum_prompt += u[0]
             sum_completion += u[1]
             sum_total += u[2]
+            try:
+                _turn_budget.note_prompt_tokens(u[0])
+            except Exception:
+                pass
             ch, cm = self._read_cache(usage_obj)
             cache_reported = cache_reported or self._cache_field_present(usage_obj)
             if first_miss < 0:
@@ -6852,6 +7472,9 @@ class AIAgent:
                 except Exception as e:
                     logger.warning(f"记录 context_stats 失败: {e}")
 
+        # 交付前独立复核结果（轮末回填，_record_turn_metrics 读取）：
+        # 默认只跑确定性检查，零额外 LLM 调用；配置 agent.review.llm 才加一次冷启动复核。
+        review_state: dict = {}
         def _record_turn_metrics():
             """把本轮效率指标落盘（纯观测，不参与决策）。
 
@@ -6874,7 +7497,7 @@ class AIAgent:
                 "tool_errors": eff_tool_errors,
                 "re_reads": eff_re_reads,
                 "duration_ms": duration_ms,
-            })
+            }, feedback=_user_feedback_signal(message))
             # 交付文本埋点：套话 / 道歉 / 结尾征询（只落计数，不落原文）。
             _reply_style_flush(full_text, tool_round)
             _reply = ""
@@ -6906,6 +7529,9 @@ class AIAgent:
             eff_verify_shell = int(getattr(self, "_verify_shell_hits", 0) or 0)
             # 「改前必读」轮级读数（口径 = 本进程窗口，与 turn_metrics 逐轮对照）。
             eff_blind_edits = int(getattr(self, "_blind_edits", 0) or 0)
+            eff_blind_blocks = int(getattr(self, "_blind_blocks", 0) or 0)
+            eff_blind_lineno = int(getattr(self, "_blind_lineno", 0) or 0)
+            eff_blind_noline = int(getattr(self, "_blind_noline", 0) or 0)
             eff_edit_calls = int(getattr(self, "_edit_calls", 0) or 0)
             # 「注释只写 why」轮级读数：注入行 / 注释行 / 占位残留注释行。
             eff_inject_lines = int(getattr(self, "_inject_lines", 0) or 0)
@@ -6913,8 +7539,21 @@ class AIAgent:
             eff_placeholder_comments = int(getattr(self, "_placeholder_comments", 0) or 0)
             # 「交付即停」轮级读数：只读意图轮 / 其中动了手（越界做了下一件事）。
             eff_readonly_round, eff_scope_creep = _scope_creep_stats(message, eff_call_names)
+            try:
+                _delivery.finalize(
+                    self._current_turn_id,
+                    stop_reason=stop_reason,
+                    review_verdict=str((review_state.get("metrics") or {}).get("review_verdict") or ""),
+                )
+            except Exception:
+                pass
             if tool_round <= 0:
                 return
+            try:
+                from harness.buildinfo import metrics as _bi_metrics
+                _bi = _bi_metrics()
+            except Exception:
+                _bi = {}
             try:
                 from turn_metrics import record as _rec, record_err as _rec_err
                 _rec(message, {
@@ -6925,6 +7564,10 @@ class AIAgent:
                     "cross_reads": eff_cross_reads,
                     "truncations": eff_truncations,
                     "duration_ms": duration_ms,
+                    # 时间归属：llm_ms + tool_ms + 差额（压缩/序列化/写盘/等用户）。
+                    # 与 duration_ms 同单位（毫秒），三项对账能反推口径是否漏了环节。
+                    "llm_ms": round(eff_llm_ms, 1),
+                    "tool_ms": round(eff_tool_ms, 1),
                     "tool_errors": eff_tool_errors,
                     "mergeable_calls": eff_mergeable,
                     "single_ro_hints": eff_single_ro,
@@ -6935,7 +7578,13 @@ class AIAgent:
                     "verify_shell_hits": eff_verify_shell,
                     # 「改前必读」：规则区「证据优先」的唯一数据源（分母为 0 时不判）。
                     "blind_edits": eff_blind_edits,
+                    "blind_blocks": eff_blind_blocks,
+                    "blind_lineno": eff_blind_lineno,
+                    "blind_noline": eff_blind_noline,
                     "blind_hints": eff_blind_hints,
+                    "impact_hints": eff_impact_hints,
+                    "plan_gates": int(getattr(self, "_plan_gate_hits", 0) or 0),
+                    "e2e_nudges": int(getattr(self, "_e2e_nudge_hits", 0) or 0),
                     "edit_calls": eff_edit_calls,
                     # 「注释只写 why」的唯一数据源：注入行 / 注释行 / 占位残留注释行。
                     "inject_lines": eff_inject_lines,
@@ -6962,6 +7611,11 @@ class AIAgent:
                     "base_url": config.get("base_url", ""),
                     "prompt_tokens": sum_prompt,
                     "llm_calls": rounds,
+                    # 时间构成：ttft 是 prefill 侧（含排队），gen 是输出侧。分母
+                    # timed_calls = 走了流式计时的调用数（非流式分支不计入）。
+                    "ttft_ms": round(sum_ttft_ms, 1),
+                    "gen_ms": round(sum_gen_ms, 1),
+                    "timed_calls": timed_calls,
                     "cold_miss": max(0, first_miss),
                     "tool_chars": tool_chars,
                     "call_names": eff_call_names,
@@ -6976,6 +7630,13 @@ class AIAgent:
                                     or len(tools or [])),
                     "tools_chars": _prefix_rep.get("tools_chars") or 0,
                     "seg": _seg,
+                    # 预算与交付契约：把「还剩多少预算、改了有没有验」做成结果指标，
+                    # 不再用「提示出现过」冒充验证。
+                    **_turn_budget.metrics(),
+                    **_delivery.metrics(self._current_turn_id),
+                    **(review_state.get("metrics") or {}),
+                    **_bi,
+                    "stop_reason": stop_reason,
                 })
                 # 报错轮额外落一条长期流水：turn_metrics 只留 300 行（≈1.4 天），
                 # 滚掉之后「教训写入后同类错误复发」就没法算了。
@@ -6997,9 +7658,26 @@ class AIAgent:
             # 断点续跑：先保证被中断的那一轮能执行完，再谈轮数上限
             max_tool_rounds = max(max_tool_rounds, ckpt_round)
         loop_break = False  # 死循环保护触发标记（连续 N 轮相同工具调用）
+        budget_break = False  # 预算硬停标记：保存断点后交付现状
+        _budget_warned = False
+        stop_reason = ""
         resume_tail_count = 0  # max_tokens 截断续补计数（防死循环烧钱）
         while max_tool_rounds <= 0 or tool_round < max_tool_rounds:
+            try:
+                _bstate = _turn_budget.state()
+            except Exception:
+                _bstate = "ok"
+            if _bstate == "hard":
+                budget_break = True
+                stop_reason = "budget"
+                break
             tool_round += 1
+            if _bstate == "warn" and not _budget_warned:
+                _budget_warned = True
+                try:
+                    messages.append({"role": "system", "content": _turn_budget.warn_text()})
+                except Exception:
+                    pass
             finish_reason = None  # 本轮 LLM 输出的结束原因（length=被 max_tokens 截断）
             # 轮内工具历史压缩：总量超预算时把旧轮结果压成片段，
             # 防止几十轮工具后上下文无限膨胀导致模型逐轮变慢/超窗口（"卡死"）
@@ -7017,6 +7695,7 @@ class AIAgent:
             # 断点续跑：已执行成功（结果已持久化）的工具不再重放，直接回灌结果
             resume_answered: list = []
 
+            _t_llm = time.perf_counter()
             try:
                 if resume_round:
                     if text_tool_mode:
@@ -7105,6 +7784,8 @@ class AIAgent:
                     if u:
                         _accumulate_usage(u, getattr(resp, "usage", None))
                 else:
+                    _t_req = time.perf_counter()
+                    _ttft_ms = -1.0
                     async def _create_stream():
                         _normalize_tool_rounds(messages)
                         kwargs = dict(
@@ -7151,6 +7832,8 @@ class AIAgent:
                     async for _kind, _payload in _stream_with_retry(
                             stream, _create_stream,
                             max_retries=_stream_retry_count()):
+                        if _ttft_ms < 0:
+                            _ttft_ms = (time.perf_counter() - _t_req) * 1000
                         if _kind == "reasoning":
                             # 真实推理步骤：进正文（不被工具轮撤回）+ 语音朗读
                             reasoning_all += _payload
@@ -7166,12 +7849,20 @@ class AIAgent:
                         else:
                             (last_usage, finish_reason, assistant_content,
                              tool_calls_buffer, has_tool_calls) = _payload
+                    _gen_ms = (time.perf_counter() - _t_req) * 1000
+                    # 一个 chunk 都没收到（极端：空流）时拿总时长兜底 ttft，
+                    # 否则记 0 会把均值拽虚低。
+                    sum_ttft_ms += _ttft_ms if _ttft_ms >= 0 else _gen_ms
+                    sum_gen_ms += _gen_ms
+                    timed_calls += 1
                     # 流式分支结束后读取 usage（优先用迭代中捕获的 usage chunk，
                     # 部分 openai 版本的 AsyncStream 不暴露 .usage）
                     u = self._read_usage(last_usage)
                     if u:
                         _accumulate_usage(u, last_usage)
+                    eff_llm_ms += (time.perf_counter() - _t_llm) * 1000
             except Exception as e:
+                eff_llm_ms += (time.perf_counter() - _t_llm) * 1000
                 # 模型不支持原生 function calling（如 Ollama 的 draganis/vanessa）：
                 # 自动切换为文本工具协议，保住工具能力的同时避免每次聊天都报错。
                 if (tools and not tools_retried_without and not text_tool_mode
@@ -7237,21 +7928,116 @@ class AIAgent:
             # 如果没有工具调用，对话结束
             if not has_tool_calls and not text_tool_call:
                 full_text = _strip_think_markers(assistant_content.strip())
+                # 修复闭环（有界）：验证失败时不许把本轮当完成交付。
+                # 先回灌失败摘录、要求「改 → 重跑同一条验证」；次数用尽或原地重复才停，
+                # 停止时给出结构化诊断并让任务保持打开（finalize 按 verify_failed 处理）。
+                _repair_note = ""
+                try:
+                    _rep = _delivery.repair_needed(self._current_turn_id)
+                except Exception:
+                    _rep = {}
+                if _rep and not budget_break and not loop_break:
+                    _limit = _repair_limit()
+                    # 0 = 用户显式关闭返工：退回普通「未验证」脚注，不判失败、
+                    # 也不保留任务——关闭就该彻底关掉，而不是换一种方式照样拦。
+                    if _limit > 0:
+                        _attempts = int(_rep.get("attempts") or 0)
+                        if _attempts < _limit and not _rep.get("stalled"):
+                            try:
+                                _rp = _delivery.repair_prompt(
+                                    self._current_turn_id, limit=_limit)
+                            except Exception:
+                                _rp = ""
+                            if _rp:
+                                if assistant_content and assistant_content.strip():
+                                    messages.append({"role": "assistant",
+                                                     "content": assistant_content})
+                                messages.append({"role": "system", "content": _rp})
+                                yield TurnStatus(
+                                    f"验证未通过，正在自动返工"
+                                    f"（{_attempts + 1}/{_limit}）……")
+                                continue
+                        else:
+                            try:
+                                _repair_note = _delivery.repair_give_up(self._current_turn_id)
+                            except Exception:
+                                _repair_note = ""
+                            if _repair_note:
+                                stop_reason = "verify_failed"
+                                # 语法/编译级失败 = 本轮把代码写坏了：回滚到轮前快照，
+                                # 不把不可运行的状态留在工作区。测试失败不回滚——那可能是
+                                # 仓库既有的红，回滚会把改对的文件一起抹掉。
+                                if _rep.get("kind") == "syntax" and _auto_rollback_on_syntax():
+                                    try:
+                                        from harness import turn_snapshot as _turn_snap
+                                        _rb = _turn_snap.undo(self._current_turn_id)
+                                    except Exception:
+                                        _rb = ""
+                                    if _rb and "还原：" in _rb:
+                                        _repair_note += "\n\n【已自动回滚本轮改动】\n" + _rb
+                # 端到端验收：大任务只有单测/类型检查回执、没真跑一次产物 →
+                # 先催一次真实入口（一轮只催一次）；补催后仍没跑，就写进最终答复，
+                # 不让「测试绿」冒充「用户能用」。
+                _need_e2e = False
+                try:
+                    _need_e2e = (_e2e_nudge_on() and self._is_big_turn()
+                                 and _delivery.needs_e2e(self._current_turn_id))
+                except Exception:
+                    _need_e2e = False
+                if (_need_e2e and not _repair_note and not budget_break and not loop_break
+                        and not getattr(self, "_e2e_nudged", False)):
+                    self._e2e_nudged = True
+                    self._e2e_nudge_hits = int(getattr(self, "_e2e_nudge_hits", 0) or 0) + 1
+                    _e2e_msg = (
+                        "【端到端验收】本轮改动已有单元测试/类型检查回执，但还没真跑一次产物。"
+                        "收工前补一次真实入口验证：启动服务并请求接口、运行一次生成脚本并检查"
+                        "产物、或执行一次 CLI 主流程。跑完把命令与关键输出作为验证回执。"
+                        "如果该改动确实无法端到端运行（纯库/纯配置/纯文档），说明理由即可收工。"
+                    )
+                    _vc = _task_verify_cmd()
+                    if _vc:
+                        _e2e_msg += (f"\n任务账本登记的验收命令是：{_vc} —— "
+                                     "直接跑它，把命令与关键输出贴回来。")
+                    messages.append({"role": "system", "content": _e2e_msg})
+                    yield TurnStatus("功能已完成但未真跑一次产物，正在补端到端验证……")
+                    continue
+                # 交付脚注：有改动但没有成功验证回执 → 明确告诉用户「未验证」，
+                # 不再让模型的自述成为唯一完成判据。
+                try:
+                    _dv_note = _delivery.footnote(self._current_turn_id)
+                except Exception:
+                    _dv_note = ""
+                # 已给出返工诊断时不再叠加「未验证」脚注：两段都在说同一件事，
+                # 且诊断里有命令、输出与建议，信息量更全。
+                if _repair_note:
+                    _dv_note = _repair_note
+                elif _need_e2e:
+                    try:
+                        _dv_note = _delivery.e2e_note(self._current_turn_id)
+                    except Exception:
+                        pass
                 if text_tool_mode and tools:
                     # 非流式路径：文本尚未输出，补发；并清掉可能残留的标记
                     full_text = TEXT_TOOL_CALL_STRIP_RE.sub("", full_text).strip()
+                    if _dv_note:
+                        full_text = (full_text + _dv_note).strip()
                     if full_text:
                         yield TextDelta(full_text)
                 elif full_text:
                     # 原生流式：文本已在生成过程中经 StreamDelta 实时流出，
                     # 这里只把最终全文交给服务端入历史（不重复推送展示/语音）
                     yield FinalText(full_text)
-                if full_text:
-                    await self.memory.add_message("assistant", full_text, source=msg_source)
+                    if _dv_note:
+                        yield TextDelta(_dv_note)
+                elif _dv_note:
+                    yield TextDelta(_dv_note)
+                if full_text or _dv_note:
+                    _mem_text = (full_text + _dv_note) if _dv_note else full_text
+                    await self.memory.add_message("assistant", _mem_text, source=msg_source)
                     # 提取用户记忆：仅用户直接输入（环境交互不提取，避免把环境
                     # 描述误当成用户信息，也不让重复的环境内容污染长期记忆）
                     if msg_source != "auto":
-                        await self.memory.extract_and_save_memories(message, full_text)
+                        await self.memory.extract_and_save_memories(message, _mem_text)
                 # 对话结束：发出用量事件（有真实数据才发，全方法最多一次）
                 if not usage_emitted and sum_total > 0:
                     usage_emitted = True
@@ -7312,6 +8098,7 @@ class AIAgent:
                     else:
                         full_text = f"（检测到工具循环：{lh}，已停止；建议换一种方法或把任务拆小再试）"
                         loop_break = True
+                        stop_reason = "loop"
                         break
 
                 # 跨轮串行观测：文本协议每轮只有一个工具，正是「单发」判据的现场
@@ -7378,6 +8165,18 @@ class AIAgent:
                 # 必须与文本协议分支同挂（有源码级断言测试钉死，漏挂一条立刻红）。
                 self._watch_read_edit(
                     tool_name, cleaned_args if cleaned_args is not None else arguments)
+                try:
+                    _delivery.note_tool(
+                        self._current_turn_id, tool_name,
+                        cleaned_args if cleaned_args is not None else arguments,
+                        success, result,
+                        is_edit=_is_edit_call(
+                            tool_name, cleaned_args if cleaned_args is not None else arguments),
+                        is_verify=_is_verify_call(
+                            tool_name, cleaned_args if cleaned_args is not None else arguments))
+                    _turn_budget.note_tool_call()
+                except Exception:
+                    pass
                 if not success:
                     eff_tool_errors += 1
                     eff_err_names.append(tool_name)
@@ -7409,6 +8208,10 @@ class AIAgent:
                 if _blind_hint:
                     _llm_result = str(_llm_result) + _blind_hint
                     eff_blind_hints += 1
+                _impact_hint = self._impact_edit_hint()
+                if _impact_hint:
+                    _llm_result = str(_llm_result) + _impact_hint
+                    eff_impact_hints += 1
                 _plan_hint = self._plan_miss_hint() + self._plan_early_hint()
                 if _plan_hint:
                     _llm_result = str(_llm_result) + _plan_hint
@@ -7421,6 +8224,12 @@ class AIAgent:
                 if _verify_hint:
                     _llm_result = str(_llm_result) + _verify_hint
                     eff_verify_hints += 1
+                    try:
+                        _cmd_hint = _delivery.verify_command_hint(self._current_turn_id)
+                    except Exception:
+                        _cmd_hint = ""
+                    if _cmd_hint:
+                        _llm_result = str(_llm_result) + _cmd_hint
                 _predict_hint = self._predict_miss_hint(str(result))
                 if _predict_hint:
                     _llm_result = str(_llm_result) + _predict_hint
@@ -7506,6 +8315,7 @@ class AIAgent:
                     else:
                         full_text = f"（检测到工具循环：{lh}，已停止；建议换一种方法或把任务拆小再试）"
                         loop_break = True
+                        stop_reason = "loop"
                         break
 
                 # 断点落盘（b：原生协议轮，工具即将执行；含本轮全部待执行工具）
@@ -7518,6 +8328,7 @@ class AIAgent:
 
                 # 执行工具：先处理校验失败项（不执行），其余带心跳执行；
                 # 同一轮的多个工具调用相互独立，经运行时并行执行（可配置关闭）
+                _t_tool = time.perf_counter()
                 runtime = _get_runtime()
                 parallel = runtime is not None and runtime.parallel_tools and len(prepared) > 1
                 outcomes: dict = {}
@@ -7615,6 +8426,7 @@ class AIAgent:
 
                 ordered_outcomes = [outcomes.get(i, ("工具执行结果丢失", False))
                                     for i in range(len(prepared))]
+                eff_tool_ms += (time.perf_counter() - _t_tool) * 1000
 
                 for (tc, tool_name, tool_args_str, arguments, _err), (result, success) in zip(prepared, ordered_outcomes):
                     # 截断过长结果（代码/技能类工具放宽上限；特殊 JSON 由 server 完整消费）
@@ -7659,6 +8471,15 @@ class AIAgent:
                     self._watch_verify_tool(tool_name, arguments)
                     self._watch_plan_tool(tool_name)
                     self._watch_read_edit(tool_name, arguments)
+                    try:
+                        _delivery.note_tool(
+                            self._current_turn_id, tool_name, arguments,
+                            success, result,
+                            is_edit=_is_edit_call(tool_name, arguments),
+                            is_verify=_is_verify_call(tool_name, arguments))
+                        _turn_budget.note_tool_call()
+                    except Exception:
+                        pass
                     if not success:
                         eff_tool_errors += 1
                         eff_err_names.append(tool_name)
@@ -7707,6 +8528,10 @@ class AIAgent:
                     if _blind_hint:
                         _llm_result = str(_llm_result) + _blind_hint
                         eff_blind_hints += 1
+                    _impact_hint = self._impact_edit_hint()
+                    if _impact_hint:
+                        _llm_result = str(_llm_result) + _impact_hint
+                        eff_impact_hints += 1
                     _plan_hint = self._plan_miss_hint() + self._plan_early_hint()
                     if _plan_hint:
                         _llm_result = str(_llm_result) + _plan_hint
@@ -7721,6 +8546,12 @@ class AIAgent:
                     if _verify_hint:
                         _llm_result = str(_llm_result) + _verify_hint
                         eff_verify_hints += 1
+                        try:
+                            _cmd_hint = _delivery.verify_command_hint(self._current_turn_id)
+                        except Exception:
+                            _cmd_hint = ""
+                        if _cmd_hint:
+                            _llm_result = str(_llm_result) + _cmd_hint
                     _predict_hint = self._predict_miss_hint(str(result))
                     if _predict_hint:
                         _llm_result = str(_llm_result) + _predict_hint
@@ -7880,27 +8711,73 @@ class AIAgent:
 
             full_text = display_text
 
+        try:
+            _final_dv_note = _delivery.footnote(self._current_turn_id)
+        except Exception:
+            _final_dv_note = ""
+
+        # 交付前独立复核：只在本轮有落盘改动时触发（零成本确定性检查为默认）。
+        # 放在最终答复旁而不是轮内，避免打断工具循环；结论以脚注形式告诉用户。
+        _review_note = ""
+        try:
+            from harness import reviewer as _reviewer
+
+            async def _review_llm(prompt: str) -> str:
+                # 复核是收尾的附加动作，绝不能用它把整轮流式输出挂住。
+                resp = await asyncio.wait_for(
+                    self._client.chat.completions.create(
+                        model=self._config.get("model", ""),
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=0, max_tokens=500, stream=False),
+                    timeout=20)
+                # 复核也是真实花费，记进本轮预算，避免成本看板漏算。
+                try:
+                    _turn_budget.note_prompt_tokens(getattr(resp.usage, "prompt_tokens", 0))
+                except Exception:
+                    pass
+                return (resp.choices[0].message.content or "")
+
+            _rev = await _reviewer.review(self._current_turn_id,
+                                          llm_fn=_review_llm, reply=full_text)
+            review_state["metrics"] = _rev.get("metrics") or {}
+            _review_note = _reviewer.note(_rev)
+        except Exception as e:
+            logger.debug("交付前复核跳过: %s", e)
+        if _review_note:
+            _final_dv_note = (_final_dv_note or "") + _review_note
+
+        # 预算硬停：不假装完成，交付现状并保留断点，用户说「继续」可续跑
+        if budget_break:
+            _bt = _turn_budget.hard_text() + _final_dv_note
+            full_text = (full_text + "\n\n" + _bt) if full_text else _bt
+            yield TextDelta(_bt)
+            await self.memory.add_message("assistant", full_text, source=msg_source)
+            self._pause_ckpt_on_end = True
         # 超过最大轮数 / 死循环保护触发
-        if loop_break:
+        elif loop_break:
             # 工具轮正文为空时只给简短说明，绝不把累积的推理步骤拼进正文
             if not full_text:
                 full_text = (
                     f"（连续 {_repeat_guard_limit()} 轮调用完全相同的工具和参数，已自动停止；"
                     "建议换一种方法或拆小任务再试）")
+            full_text += _final_dv_note
             yield TextDelta(full_text)
             await self.memory.add_message("assistant", full_text, source=msg_source)
         elif full_text:
             # 正常完成：正文即结论，不再追加「说继续」的续跑提示——
             # 那句话把每次正常交付都读成「做了一半」，把判断成本推回给用户
+            if _final_dv_note:
+                yield TextDelta(_final_dv_note)
+                full_text += _final_dv_note
             await self.memory.add_message("assistant", full_text)
         else:
             # 无正文 = 轮数用尽或输出被截断：先自动补一次「无工具收尾」，把已有
             # 进展写成结论交付。连收尾都拿不到正文，才如实说明中断原因。
             _closing = await self._closing_summary(messages, config, mode)
             if _closing:
-                full_text = _closing
-                yield TextDelta(_closing)
-                await self.memory.add_message("assistant", _closing)
+                full_text = _closing + _final_dv_note
+                yield TextDelta(full_text)
+                await self.memory.add_message("assistant", full_text)
             elif reasoning_all:
                 _tail = "（本轮输出被截断，未产出正文；已完成的工具结果均已落盘）"
                 yield TextDelta(_tail)

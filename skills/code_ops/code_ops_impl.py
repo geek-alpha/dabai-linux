@@ -372,6 +372,41 @@ def _near_miss_hint(lines: list, anchor: str, max_hits: int = 3) -> str:
                         for r, ln, text in hits))
 
 
+def _mismatch_diagnosis(lines: list, old: str) -> str:
+    """多行 old 没命中时，指出「从第几行开始对不上」以及文件里的真实内容。
+
+    旧 `_near_miss_hint` 拿整个多行 old 跟每一行比，长度悬殊、ratio 恒低，回执
+    永远是「第 1 行（相似 61%）」——指不到真正写错的那一行（如 `retrun 1`），
+    模型只能重读整个文件。这里先用首行定位起点，再逐行比对，直接点出错处。
+    """
+    t_lines = [l for l in (old or "").strip().split("\n") if l.strip()]
+    if not t_lines or not lines:
+        return ""
+    first = t_lines[0].strip()
+    best_i, best_r = -1, -1.0
+    for i, l in enumerate(lines):
+        ls = l.strip()
+        if not ls:
+            continue
+        r = difflib.SequenceMatcher(None, first, ls).ratio()
+        if r > best_r:
+            best_r, best_i = r, i
+    if best_i < 0 or best_r < 0.6:
+        return ""
+    for j, tl in enumerate(t_lines):
+        at = best_i + j
+        if at >= len(lines):
+            return (f"old 有 {len(t_lines)} 行，但文件从第 {best_i + 1} 行起只剩 "
+                    f"{len(lines) - best_i} 行。")
+        cur = lines[at].strip()
+        r = difflib.SequenceMatcher(None, tl.strip(), cur).ratio()
+        if r < 0.98:
+            return (f"old 第 {j + 1} 行对不上（相似 {r:.0%}）：\n"
+                    f"    old 里是：{tl.strip()[:100]}\n"
+                    f"    文件第 {at + 1} 行是：{cur[:100]}")
+    return ""
+
+
 def _ast_locate_node(text: str, target: str):
     """AST 结构化定位（对标 ast-grep）：在 .py 源码里找包含 target 的真实代码节点。
 
@@ -404,35 +439,104 @@ def _ast_locate_node(text: str, target: str):
     return best
 
 
-def _fuzzy_locate(text: str, target: str, min_ratio: float = 0.8):
-    """模糊容错定位（对标 comby）：target 未逐字符命中时，用 difflib 找最相近的连续行片段。
+def _fuzzy_locate(text: str, target: str, min_ratio: float = 0.95):
+    """严格模糊定位：只在「几乎确定是同一处」时返回，否则 None。
 
-    返回 (start_line, end_line) 1-based；找不到返回 None。
+    历史（2026-11-25）：旧版 min_ratio=0.8、只比第一行、不查唯一性，实测把
+    `def foo(self):` 纠偏到 `def bar(self):`（删函数时把签名劈成两半）、多行延伸
+    逐行独立判定把无关尾部上下文续进来（新旧两份叠加）。经验库 6 条同类事故同一
+    根因。行尾已在调用方归一化（text.replace("\\r\\n", "\\n")），所以「不命中」
+    基本等于模型写错了——此刻猜位置必然落在相邻代码上。
+
+    四道判据，任一不满足就 None，由调用方改成「报候选、不改」：
+      ① 首行相似度 >= min_ratio（差一两个字符仍能命中，保住原本的设计意图）
+      ② 唯一性：与第二名相差 >= 0.02，否则等于多处都像 = 不可判定
+      ③ 多行必须整体连续匹配：任一行低于阈值或越界就整段放弃（旧版 break 会
+         只替换前半段，留下新旧两份）
+      ④ 逐行均值 >= min_ratio
     """
     lines = text.split("\n")
     t_lines = [l for l in (target or "").strip().split("\n") if l.strip()]
     if not t_lines:
         return None
     first = t_lines[0].strip()
-    best_idx, best_ratio = -1, 0.0
+    scored = []
     for i, l in enumerate(lines):
-        r = difflib.SequenceMatcher(None, first, l.strip()).ratio()
-        if r > best_ratio:
-            best_ratio, best_idx = r, i
+        scored.append((difflib.SequenceMatcher(None, first, l.strip()).ratio(), i))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: -x[0])
+    best_ratio, best_idx = scored[0]
     if best_ratio < min_ratio:
         return None
-    start = best_idx
-    end = best_idx
+    if len(scored) > 1 and best_ratio - scored[1][0] < 0.02:
+        return None
+    start, end = best_idx, best_idx
+    ratios = [best_ratio]
     for j in range(1, len(t_lines)):
         if start + j >= len(lines):
-            break
+            return None
         r = difflib.SequenceMatcher(None, t_lines[j].strip(),
                                     lines[start + j].strip()).ratio()
-        if r >= min_ratio:
-            end = start + j
-        else:
-            break
+        if r < min_ratio:
+            return None
+        ratios.append(r)
+        end = start + j
+    if sum(ratios) / len(ratios) < min_ratio:
+        return None
     return (start + 1, end + 1)
+
+
+def _syntax_regressed(fp: Path, before: str, after: str) -> str:
+    """纠偏让 .py 语法从「能解析」退化为「不能解析」时返回拒绝原因。
+
+    静默破坏里最可自动验证的一类：删函数只替换了一半签名、新旧块叠加导致重复
+    声明，都会让原本能编译的文件编不过。判据必须是「改前能 parse」——否则正在
+    修语法错的文件会被永久锁死。
+    """
+    if fp.suffix.lower() != ".py":
+        return ""
+    try:
+        ast.parse(before)
+    except SyntaxError:
+        return ""
+    try:
+        ast.parse(after)
+    except SyntaxError as e:
+        return (f"⚠ 拒绝写入：这次纠偏会让文件从「语法正确」变成不能解析"
+                f"（第 {e.lineno} 行 {e.msg}），说明定位到的不是目标片段。未做任何修改。")
+    return ""
+
+
+_FUZZY_LOG = Path(__file__).resolve().parents[2] / "data" / "code_edit_fuzzy.jsonl"
+
+
+def _log_fuzzy_probe(file_s: str, mode: str, target: str, lines: list) -> None:
+    """记录 old 没逐字符命中时的 top1/top2 相似度。
+
+    为什么先测不删：2026-11-25 把纠偏从「自动改」降级为「报候选、不改」后，
+    缺一个数——旧行为到底触发多频繁？top1 落在 [0.8, 0.95) 的样本越多，说明
+    旧版一直在给这类改动猜位置；样本少就说明这个分支可以直接删掉，不留一条
+    几乎不跑的死路。改行为前先拿到分布，别拍脑袋。
+    """
+    try:
+        t = (target or "").strip()
+        cands = []
+        if t and lines:
+            for l in lines:
+                ls = l.strip()
+                if not ls:
+                    continue
+                cands.append(difflib.SequenceMatcher(None, t, ls).ratio())
+        cands.sort(reverse=True)
+        row = {"ts": round(time.time(), 1), "file": file_s, "mode": mode,
+               "top1": round(cands[0], 4) if cands else 0.0,
+               "top2": round(cands[1], 4) if len(cands) > 1 else 0.0}
+        _FUZZY_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with _FUZZY_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def _is_core(root: Path, fp: Path) -> bool:
@@ -2280,14 +2384,17 @@ def _edit_text_once(norm: str, e: dict, fp: Path, file_s: str):
         if not anchor:
             return None, ["insert 模式需要 anchor（插入锚点文本）"]
         hit_idx = [i for i, l in enumerate(lines) if anchor in l]
+        fuzzy_used = False
         if not hit_idx:
-            # 模糊容错：锚点没逐字符命中时，找最相近的行
+            # 高置信纠偏：判据极严（见 _fuzzy_locate），仍要过语法护栏
             fuzzy = _fuzzy_locate(norm, anchor)
             if fuzzy:
                 hit_idx = [fuzzy[0] - 1]
-                notes.append(f"（{file_s} 锚点未逐字符命中，已按相似行 {fuzzy[0]} 自动纠偏）")
+                fuzzy_used = True
+                notes.append(f"（{file_s} 锚点未逐字符命中，已按相似行 {fuzzy[0]} 自动纠偏，请核对 diff）")
             else:
-                hint = _near_miss_hint(lines, anchor)
+                _log_fuzzy_probe(file_s, "insert", anchor, lines)
+                hint = _mismatch_diagnosis(lines, anchor) or _near_miss_hint(lines, anchor)
                 return None, ["未找到锚点文本，未做任何修改。（锚点需与文件内容逐字符一致）"
                               + (("\n" + hint) if hint else "")]
         if len(hit_idx) > 1:
@@ -2299,6 +2406,14 @@ def _edit_text_once(norm: str, e: dict, fp: Path, file_s: str):
         dup = _dup_anchor_guard(ins, lines[idx])
         if dup:
             return None, [dup]
+        if fuzzy_used:
+            at = idx if e["position"] == "before" else idx + 1
+            trial = list(lines)
+            trial[at:at] = ins
+            bad = _syntax_regressed(fp, norm, "\n".join(trial))
+            if bad:
+                return None, [bad + "\n" + (_mismatch_diagnosis(lines, anchor)
+                                            or _near_miss_hint(lines, anchor))]
         if e["position"] == "before":
             lines[idx:idx] = ins
         else:
@@ -2328,14 +2443,22 @@ def _edit_text_once(norm: str, e: dict, fp: Path, file_s: str):
             lines[ls - 1:le] = new.split("\n") if new else []
             notes.append(f"（{file_s} 文本未逐字符命中，已按 AST 节点 {ls}-{le} 行结构化替换）")
             return "\n".join(lines), notes
-        # ② 模糊容错：找最相近的连续行片段
+        # ② 高置信纠偏：判据极严（见 _fuzzy_locate），且必须过语法护栏
         fuzzy = _fuzzy_locate(norm, old)
         if fuzzy:
             ls, le = fuzzy
-            lines[ls - 1:le] = new.split("\n") if new else []
-            notes.append(f"（{file_s} 文本未逐字符命中，已按相似行 {ls}-{le} 自动纠偏）")
+            trial = list(lines)
+            trial[ls - 1:le] = new.split("\n") if new else []
+            bad = _syntax_regressed(fp, norm, "\n".join(trial))
+            if bad:
+                _log_fuzzy_probe(file_s, "replace_syntax_rejected", old, lines)
+                return None, [bad + "\n" + (_mismatch_diagnosis(lines, old)
+                                            or _near_miss_hint(lines, old))]
+            lines = trial
+            notes.append(f"（{file_s} 文本未逐字符命中，已按相似行 {ls}-{le} 自动纠偏，请核对 diff）")
             return "\n".join(lines), notes
-        hint = _near_miss_hint(lines, old)
+        _log_fuzzy_probe(file_s, "replace", old, lines)
+        hint = _mismatch_diagnosis(lines, old) or _near_miss_hint(lines, old)
         return None, ["未找到要替换的原文（出现 0 次），未做任何修改。"
                       "原文需与文件内容逐字符一致（注意缩进/引号/换行）。"
                       + (("\n" + hint) if hint else "")]

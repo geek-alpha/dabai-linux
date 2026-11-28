@@ -39,8 +39,25 @@ LOG_KEEP = 200
 HEADLINE_CAP = 60
 
 _ROOT: str = ""
+# None = 跟随当前项目；'' 或其他 = 被测试钉死（reset_root 时不会去读真实项目状态）
+_PID = None
 _locks: dict = {}
 _locks_guard = threading.Lock()
+
+
+def _current_pid() -> str:
+    """当前项目 id；没进入项目返回空串。
+
+    任务按项目隔离：切到 B 项目时不能再把 A 的「当前任务」当成自己的，
+    否则 step/验收会记到另一个项目的账上。
+    """
+    if _PID is not None:
+        return _PID
+    try:
+        from harness.project_session import project_id
+        return project_id()
+    except Exception:
+        return ""
 
 
 def _root() -> str:
@@ -66,9 +83,18 @@ def _root() -> str:
 
 
 def reset_root(path: str = "") -> None:
-    """测试用：把根目录钉到指定路径（传空串恢复自动解析）。"""
-    global _ROOT
+    """测试用：把根目录钉到指定路径（传空串恢复自动解析）。
+
+    钉死时同时把项目 id 固定为空：测试不该受本机 project_session.json 影响。
+    """
+    global _ROOT, _PID
     _ROOT = path or ""
+    _PID = "" if path else None
+    if _ROOT:
+        try:
+            os.makedirs(_ROOT, exist_ok=True)
+        except Exception:
+            pass
 
 
 def _lock_for(key: str) -> threading.RLock:
@@ -121,10 +147,16 @@ def _list_ids() -> list:
 
 
 def list_tasks(status: str = "") -> list:
+    pid = _current_pid()
     tasks = []
     for tid in _list_ids():
         t = _load(tid)
         if not t:
+            continue
+        # 没有 project_id 的是升级前的老任务：到处都是可见的（迁移期不做隐藏）；
+        # 带 project_id 的只在所属项目里可见。
+        tp = str(t.get('project_id') or '')
+        if pid and tp and tp != pid:
             continue
         if status and t.get('status') != status:
             continue
@@ -171,30 +203,76 @@ def _norm_acceptance(raw) -> tuple:
     return items, None
 
 
+def _has_cycle(steps) -> bool:
+    """步骤依赖是否成环（成环 = 没有可执行起点，直接拒绝而不是让调度器空转）。"""
+    state = {}
+
+    def dfs(n):
+        st = state.get(n)
+        if st == 1:
+            return True
+        if st == 2:
+            return False
+        state[n] = 1
+        for m in (steps[n - 1].get('depends_on') or []):
+            if 1 <= m <= len(steps) and dfs(m):
+                return True
+        state[n] = 2
+        return False
+
+    return any(dfs(i) for i in range(1, len(steps) + 1))
+
+
 def _norm_steps(raw) -> tuple:
-    """步骤归一化：字符串或 {step, status, evidence} 都收，返回 (steps, err)。"""
+    """步骤归一化：字符串或 {step, status, evidence, depends_on} 都收。
+
+    depends_on 用 1-based 序号表达依赖——DAG 顺序必须由账本兜住：
+    依赖没完成的步骤不许开工/收尾，这样「可并行」提示才不是一句空话。
+    """
     if raw is None:
         return [], None
     if not isinstance(raw, list):
         return None, 'steps 必须是数组：["步骤1", "步骤2"]'
     if len(raw) > MAX_STEPS:
         return None, f'步骤最多 {MAX_STEPS} 条（当前 {len(raw)}）'
-    steps = []
+    steps, dep_lists = [], []
     for i, item in enumerate(raw, 1):
         if isinstance(item, dict):
             text = str(item.get('step') or item.get('text') or '').strip()
             status = str(item.get('status') or 'pending').strip()
             ev = item.get('evidence') or []
+            deps = item.get('depends_on') or item.get('deps') or []
         else:
-            text, status, ev = str(item or '').strip(), 'pending', []
+            text, status, ev, deps = str(item or '').strip(), 'pending', [], []
         if not text:
             return None, f'第 {i} 步是空的'
         if status not in VALID_STATUS:
             return None, f'第 {i} 步 status={status!r} 非法，只能是 {" / ".join(VALID_STATUS)}'
         if isinstance(ev, str):
             ev = [ev]
+        if isinstance(deps, (int, str)):
+            deps = [deps]
+        norm = []
+        for d in (deps or []):
+            try:
+                di = int(d)
+            except Exception:
+                continue
+            if di not in norm:
+                norm.append(di)
         steps.append({'step': text, 'status': status,
-                      'evidence': [str(e) for e in ev if str(e).strip()]})
+                      'evidence': [str(e) for e in ev if str(e).strip()],
+                      'depends_on': norm})
+        dep_lists.append(norm)
+
+    total = len(steps)
+    for i, deps in enumerate(dep_lists, 1):
+        for d in deps:
+            if d == i or not (1 <= d <= total):
+                return None, (f'第 {i} 步 depends_on={d} 非法：'
+                              f'只能依赖 1~{total} 中的其它步骤')
+    if _has_cycle(steps):
+        return None, '步骤依赖成环（例如 1→2 且 2→1），没有可执行的起点'
     running = [s for s in steps if s['status'] == 'in_progress']
     if len(running) > 1:
         names = '、'.join(_clip(s['step'], 16) for s in running)
@@ -237,6 +315,23 @@ def _pct(task: dict) -> tuple:
     return (round(100.0 * done / total) if total else 0), s_done, len(steps), a_ok, len(acc)
 
 
+def ready_steps(task: dict) -> list:
+    """依赖已满足、现在就能并行推进的 pending 步骤：[(1-based 序号, step)]。
+
+    大任务的瓶颈常常是「所有步骤都在等一个前序」；账本能把无依赖的分支标出来，
+    模型才有可能在同一轮里并行派发（多工具调用 / 多个子智能体）。
+    """
+    steps = task.get('steps') or []
+    done = {i for i, s in enumerate(steps, 1) if s.get('status') == 'completed'}
+    out = []
+    for i, s in enumerate(steps, 1):
+        if s.get('status') != 'pending':
+            continue
+        if all(d in done for d in (s.get('depends_on') or [])):
+            out.append((i, s))
+    return out
+
+
 # ---------------------------------------------------------------- 头部摘要
 
 def header_digest(cap: int = DIGEST_CAP) -> str:
@@ -258,8 +353,22 @@ def header_digest(cap: int = DIGEST_CAP) -> str:
             if running:
                 seg += f"（进行中：{_clip(running.get('step'), 24)}）"
             bits.append(seg)
+        # 跨会话续跑最需要回答的两个问题：「从哪继续」「哪些可以一起做」。
+        steps = task.get('steps') or []
+        ready = ready_steps(task)
+        pend = [(i, s) for i, s in enumerate(steps, 1) if s.get('status') == 'pending']
+        if len(ready) >= 2:
+            bits.append('可并行：' + '、'.join(_clip(s.get('step'), 10) for _, s in ready[:3]))
+        elif pend and not any(s.get('status') == 'in_progress' for s in steps):
+            bits.append('下一步：' + _clip(pend[0][1].get('step'), 18))
+        if task.get('hold_reason'):
+            bits.append('待续：' + _clip(task.get('hold_reason'), 20))
         if a_total:
             bits.append(f"验收取证 {a_ok}/{a_total}")
+        # 多步任务却没有可直接执行的验收命令 = 收尾时只能靠「我觉得做完了」。
+        # 每轮用 4 个字提醒一次，比在系统提示词里再写一条长规则便宜得多。
+        if len(steps) >= 3 and not task.get('verify'):
+            bits.append('缺验收命令')
         qs = [q for q in (task.get('open_questions') or []) if q]
         if qs:
             bits.append(f"未决：{_clip(qs[0], 24)}")
@@ -273,6 +382,97 @@ def header_digest(cap: int = DIGEST_CAP) -> str:
         return text
     except Exception:
         return ""
+
+
+# ---------------------------------------------------------------- 自动交付契约
+
+AUTO_ACCEPTANCE = "改动/交付内容通过可执行的验证或核查（命令退出码 0、测试通过或关键证据有回执）"
+
+
+def auto_open(goal: str, kind: str = "code") -> str:
+    """复杂轮第一次落盘改动时自动开工，返回任务 id。
+
+    不是替代 task_open：模型显式开的任务优先，这里只在「没有活动任务」时补一条
+    source=auto 的交付记录，让每个编辑轮都有可审计的验收与证据轨迹。
+    """
+    cur = current_task()
+    if cur:
+        # 自动任务昨天没验完就搁着了：不要让它吞掉今天一个不相干的新任务。
+        # 手工任务永远不被自动归档。
+        if cur.get("source") == "auto":
+            ts = float(cur.get("auto_at") or cur.get("created_at") or 0)
+            if ts and time.time() - ts > 24 * 3600:
+                try:
+                    _do_close({"id": cur.get("id"), "force": True})
+                except Exception:
+                    pass
+                cur = None
+        if cur:
+            return cur.get("id") or ""
+    goal = str(goal or "").strip()
+    if not goal:
+        return ""
+    try:
+        _do_open({
+            "goal": goal,
+            "title": _clip(goal, 40),
+            "acceptance": [AUTO_ACCEPTANCE],
+        })
+    except Exception:
+        return ""
+    task = current_task()
+    if not task:
+        return ""
+    if not task.get("source"):
+        task["source"] = "auto"
+        task["auto_kind"] = kind
+        task["auto_at"] = time.time()
+        try:
+            _save(task)
+        except Exception:
+            pass
+    return task.get("id") or ""
+
+
+def auto_finish(tid: str, evidence: str = "", reason: str = "") -> str:
+    """轮末自动收单：有证据→验收通过；没有→force 关闭并留痕。
+
+    只处理 source=auto 的任务，绝不替用户关闭手工任务。
+    """
+    task = _load(tid) if tid else None
+    if not task or task.get("source") != "auto":
+        return ""
+    try:
+        if evidence:
+            _do_step({"id": tid, "accept": 1, "evidence": str(evidence)[:800]})
+            return _do_close({"id": tid})
+        _do_step({"id": tid, "note": reason or "轮末未取得验证回执"})
+        return _do_close({"id": tid, "force": True})
+    except Exception as exc:
+        return f"自动收单失败：{exc}"
+
+
+def auto_hold(tid: str, reason: str = "") -> str:
+    """轮末保留任务：只对 source=auto 的任务记一条「为什么没关」，不关闭。
+
+    用于预算/死循环提前终止、复核证据不足这三种情况——它们都没做完，
+    强行关闭会让任务账本把「半成品」记成「已交付」，也让下一轮重新开一条新任务。
+    """
+    task = _load(tid) if tid else None
+    if not task or task.get("source") != "auto":
+        return ""
+    try:
+        _do_step({"id": tid, "note": str(reason or "轮末保留任务，等待续跑")[:300]})
+        # 「为什么停下」必须跨会话可见：下一轮注入的摘要会显示「待续：…」，
+        # 否则续跑只知道任务还在，却不知道停在哪、该从哪接。
+        task = _load(tid)
+        if task:
+            task['hold_reason'] = _clip(reason or '等待续跑', 40)
+            task['held_at'] = time.time()
+            _save(task)
+        return "kept_open"
+    except Exception as exc:
+        return f"auto_hold 失败：{exc}"
 
 
 # ---------------------------------------------------------------- 工具实现
@@ -293,11 +493,17 @@ def _do_open(args) -> str:
     steps, err = _norm_steps(args.get('steps'))
     if err:
         return err
+    # 项目级契约：验收命令（客观判据）与目录/接口约定（并行子智能体的共同语言）。
+    # 都是自由文本，不做结构校验——它们是给人/子智能体读的约定，不是可执行配置。
+    verify = str(args.get('verify') or '').strip()[:600]
+    layout = str(args.get('layout') or '').strip()[:1200]
     tid = 't' + uuid.uuid4().hex[:6]
     now = time.time()
     task = {
         'id': tid, 'title': title, 'goal': goal,
         'acceptance': acc, 'steps': steps,
+        'verify': verify, 'layout': layout,
+        'project_id': _current_pid(),
         'status': 'open',
         'created_at': now, 'updated_at': now,
         'open_questions': [str(q) for q in (args.get('questions') or []) if str(q).strip()],
@@ -314,6 +520,16 @@ def _do_open(args) -> str:
         lines.append(f'步骤 {len(steps)} 步——推进一步就 task_step 更新，别到最后一次性补完。')
     else:
         lines.append('还没步骤：把实现路径拆成 3~8 步，一次 task_step 带 steps 提交。')
+    if verify:
+        lines.append(f'验收命令：{_clip(verify, 120)}')
+    else:
+        lines.append('还没写验收命令（verify）：大任务要有一条能直接跑出结果的命令'
+                     '（pytest / npm test / 脚本入口），用户没给就自己定一条再动手。')
+    if layout:
+        lines.append('目录/接口约定已记录（派发的子智能体会共用这套约定）。')
+    elif len(steps) >= 3:
+        lines.append('还没写目录/接口约定（layout）：项目一拆模块，各写各的必然对不上——'
+                     '开工前先把目录结构与关键接口签名写清楚。')
     return '\n'.join(lines) + '\n\n' + header_digest().strip()
 
 
@@ -340,6 +556,14 @@ def _do_step(args) -> str:
             task['steps'] = steps
             notes.append(f'步骤整份更新为 {len(steps)} 步')
 
+        # 项目级契约的补写：闸门/摘要提示「缺验收命令」时，模型可以直接补，不必重开任务。
+        if 'verify' in args:
+            task['verify'] = str(args.get('verify') or '').strip()[:600]
+            notes.append('验收命令已更新' if task['verify'] else '验收命令已清空')
+        if 'layout' in args:
+            task['layout'] = str(args.get('layout') or '').strip()[:1200]
+            notes.append('目录/接口约定已更新' if task['layout'] else '目录/接口约定已清空')
+
         # ② 改某一步的状态与证据
         status = str(args.get('status') or '').strip()
         if status or args.get('index') or args.get('step'):
@@ -356,6 +580,15 @@ def _do_step(args) -> str:
                             if j != idx and s.get('status') == 'in_progress':
                                 return (f'第 {j + 1} 步还在 in_progress'
                                         f'（{_clip(s["step"], 20)}）——先把它标 completed。')
+                    # 依赖没完成不许开工/收尾：DAG 顺序由账本兜住，而不是靠模型自觉。
+                    if status in ('in_progress', 'completed'):
+                        blocked = [d for d in (task['steps'][idx].get('depends_on') or [])
+                                   if 0 <= d - 1 < len(task['steps'])
+                                   and task['steps'][d - 1].get('status') != 'completed']
+                        if blocked:
+                            return (f'第 {idx + 1} 步依赖第 '
+                                    f'{"、".join(str(d) for d in blocked)} 步，'
+                                    '先把依赖步标 completed 再推进它。')
                     task['steps'][idx]['status'] = status
                     notes.append(f'第 {idx + 1} 步 → {_STATUS_CN[status]}')
                 ev = args.get('evidence')
@@ -399,6 +632,10 @@ def _do_step(args) -> str:
         if not notes and not note:
             return ('task_step 什么都没改。给 index+status 推进步骤、'
                     'accept+evidence 给判据取证、question 记未决、note 写日志——至少给一样。')
+        # 真推进了就把「为什么停下」清掉：它属于上一段停滞，不该一直挂在摘要里。
+        if args.get('steps') or status or acc_i:
+            task.pop('hold_reason', None)
+            task.pop('held_at', None)
         _save(task)
 
     pct, s_done, s_total, a_ok, a_total = _pct(task)
@@ -427,10 +664,22 @@ def _do_read(args) -> str:
             lines += [f'  {i}. {_MARK[s["status"]]} {s["step"]}'
                       + (f'  证据 {len(s.get("evidence") or [])} 条' if s.get('evidence') else '')
                       for i, s in enumerate(task['steps'], 1)]
+            ready = ready_steps(task)
+            pend = [s for s in task['steps'] if s.get('status') == 'pending']
+            if len(ready) >= 2:
+                lines.append('可并行：' + '、'.join(s['step'] for _, s in ready[:5]))
+            elif pend and not any(s.get('status') == 'in_progress' for s in task['steps']):
+                lines.append('下一步：' + pend[0]['step'])
+        if task.get('hold_reason'):
+            lines.append('待续原因：' + task['hold_reason'])
         if task.get('acceptance'):
             lines.append('验收判据：')
             lines += [f'  {i}. {"✅" if a.get("evidence") else "⬜"} {a["text"]}'
                       for i, a in enumerate(task['acceptance'], 1)]
+        if task.get('verify'):
+            lines.append('验收命令（可直接跑）：' + task['verify'])
+        if task.get('layout'):
+            lines.append('目录/接口约定：\n' + task['layout'])
         if task.get('open_questions'):
             lines.append('未决：' + '；'.join(task['open_questions'][:5]))
         if task.get('artifacts'):

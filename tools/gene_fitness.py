@@ -17,6 +17,7 @@ tools/lesson_add.py:36 按 FIFO 截断 60 条，agent.py:1860 只注入前 6 条
 """
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -269,6 +270,19 @@ def report():
             print(f"    {slot['tasks']:>3} 个任务 · {k:26s} 结局 {oc}")
     else:
         print("任务级样本：审计里还没有终态任务——不是采集失败。")
+    fidx, fbase = feedback_index(exp)
+    if fbase.get("ruled"):
+        n = fbase["ruled"]
+        print(f"用户反馈（因变量＝下一条用户消息对上一轮的评价，规则判定）："
+              f"{n} 轮被评价 · 纠正 {fbase['correction']} · 不满 {fbase['negative']} · 认可 {fbase['positive']}")
+        for k, slot in sorted(fidx.items(), key=lambda kv: (-kv[1]["ruled"], kv[0]))[:6]:
+            print(f"    {slot['ruled']:>3} 轮被评价 · {k:26s} 纠正 {slot['correction']}"
+                  f" · 不满 {slot['negative']} · 认可 {slot['positive']}")
+        if n < 20:
+            print(f"    门槛：被评价轮次 {n} < 20，只记录不下结论（单条基因的样本更少）。")
+    else:
+        print("用户反馈：还没有被评价的轮次——不是采集失败（agent.py:_user_feedback_signal"
+              " 只认开头明确表态，新任务类消息不判）。")
     print("结论口径：窗口外的基因不是「没用」，是「没被验证过」——按新近度淘汰等于拿没测当没用。")
     src = (rows[0].get("win_src") if rows else "") or "按当前曝光复现"
     print(f"在场口径：{src}；轮换规则＝前 {fresh_default()} 条新近位 + "
@@ -572,6 +586,42 @@ def identifiability(exp, min_rounds=20):
     return fixed, thin, ok
 
 
+def feedback_index(exp):
+    """把用户反馈折回「它评价的那一轮」的基因，并给同期基线。
+
+    反馈落在下一行流水的 metrics 里（用户下一条消息到了才看得见），归因靠
+    metrics.user_feedback_on 指回上一轮的 turn——不能按行号相邻去猜：中间可能因为
+    无注入轮、写入失败或进程重启缺行，猜错了整列就变成假信号。
+
+    返回 (index, baseline)；baseline = {"ruled": 被评价轮数, "correction": n, ...}。
+    同一轮被多行重复评价只算一次。
+    """
+    by_turn = {}
+    for row in exp:
+        t = str(row.get("turn") or "")
+        if t:
+            by_turn.setdefault(t, set()).update(str(k) for k in (row.get("keys") or []))
+    index, base = {}, {"ruled": 0, "correction": 0, "negative": 0, "positive": 0}
+    seen = set()
+    for row in exp:
+        m = row.get("metrics")
+        m = m if isinstance(m, dict) else {}
+        fb = str(m.get("user_feedback") or "")
+        on = str(m.get("user_feedback_on") or "")
+        if fb not in ("correction", "negative", "positive") or not on:
+            continue
+        if on in seen or on not in by_turn:
+            continue
+        seen.add(on)
+        base["ruled"] += 1
+        base[fb] += 1
+        for k in by_turn[on]:
+            slot = index.setdefault(k, {"ruled": 0, "correction": 0, "negative": 0, "positive": 0})
+            slot["ruled"] += 1
+            slot[fb] += 1
+    return index, base
+
+
 def last_turn_metrics(path=None):
     """读 turn_metrics.jsonl 的末行（坏行往前找）。对账用；文件缺失返回 {}。"""
     p = Path(path) if path else TURN_METRICS
@@ -598,6 +648,86 @@ def order_by_exposure(items):
     stats = load_stats()
     texts = [str(x) for x in (items if isinstance(items, list) else [])]
     return sorted(texts, key=lambda t: int((stats.get(key_of(t)) or {}).get("inject", 0)))
+
+
+# 英文功能词：出现频率高、却几乎不携带情境信息（idf 也会压它们，但库小时压不住）
+_EN_STOP = frozenset((
+    "the", "and", "for", "not", "but", "you", "are", "was", "were", "this", "that",
+    "with", "from", "have", "has", "had", "will", "would", "can", "could", "should",
+    "into", "out", "its", "any", "all", "one", "two", "our", "your", "they", "them",
+    "then", "than", "there", "here", "what", "when", "which", "who", "how", "why",
+    "use", "using", "used", "get", "set", "run", "did", "does", "done", "only", "just",
+))
+_WORD_RE = re.compile(r"[a-z0-9_]{2,}")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def tokens(text):
+    """切成可比较的 token：英文/数字按词（小写），中文按字符 bigram。
+
+    中文没有空格，按整句比会把「改测试」和「改测试用例」判成不相关；bigram 是不引入
+    分词依赖时最接近「词」的粒度。单字串保留单字——丢掉它会让「库」「键」这类单字
+    情境彻底失配。
+    """
+    s = str(text or "").lower()
+    out = [w for w in _WORD_RE.findall(s) if w not in _EN_STOP]
+    for seg in _CJK_RE.findall(s):
+        if len(seg) == 1:
+            out.append(seg)
+        else:
+            out.extend(seg[i:i + 2] for i in range(len(seg) - 1))
+    return out
+
+
+def idf_index(corpus):
+    """df → idf，返回 (索引, 文档数)。只在库内少数基因里出现的 token 才携带情境信息。
+
+    没有 idf 的话「文件」「工具」「代码」每个基因里都有，任何情境都能跟任意基因
+    「匹配上」，条件激活就退化成了随机排序。
+    """
+    docs = [set(tokens(x)) for x in (corpus if isinstance(corpus, (list, tuple)) else [])]
+    n = len(docs)
+    df = {}
+    for d in docs:
+        for t in d:
+            df[t] = df.get(t, 0) + 1
+    return {t: math.log((n + 1.0) / (c + 1.0)) for t, c in df.items()}, n
+
+
+def affinity(text, ctx_tokens, idf):
+    """基因覆盖了当前情境里哪些信息性 token：共有 token 的 idf 之和。
+
+    不按基因长度归一：实测真实库里 500 条教训平均 199 字符，都是完整段落，长度
+    差异小；而按长度归一（无论是除以长度还是 sqrt）会反过来让「短而泛」的基因
+    压过「长而准」的。分母用基因总权重更糟——199 字对应约 200 个 bigram，
+    覆盖率被压倒 0.01 量级，任何绝对阈值都失效（实测 p99 仅 0.02）。
+    idf 里没有的 token（库外词）按最高权重算——库外词恰恰是「新情境」信号。
+    """
+    if not ctx_tokens or not idf:
+        return 0.0
+    gt = set(tokens(text))
+    if not gt:
+        return 0.0
+    top = max(idf.values())
+    return sum(idf.get(t, top) for t in (gt & ctx_tokens))
+
+
+def order_by_context(items, ctx, corpus=None):
+    """按与当前情境的相关度把候选分成 (命中, 未命中) 两段，各自内部按曝光升序。
+
+    返回两段而不是一个混合列表：调用方必须把「探索位」留给未命中的那条，否则实验
+    设计会塌——全都相关时窗口会固定下来，恒在场又回来了，效应重新不可识别。
+    ctx 为空时命中段为空，调用方自然退回纯曝光轮换（与旧行为等价）。
+    """
+    texts = [str(x) for x in (items if isinstance(items, list) else [])]
+    ct = set(tokens(ctx))
+    if not ct or not texts:
+        return [], order_by_exposure(texts)
+    idf, _ = idf_index(corpus if corpus else texts)
+    scored = [(affinity(t, ct, idf), i, t) for i, t in enumerate(texts)]
+    hit = [t for s, _, t in sorted(scored, key=lambda x: (-x[0], x[1])) if s > 0]
+    miss = [t for s, _, t in sorted(scored, key=lambda x: x[1]) if s <= 0]
+    return order_by_exposure(hit), order_by_exposure(miss)
 
 
 def touch_many():

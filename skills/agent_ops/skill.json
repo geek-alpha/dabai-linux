@@ -383,6 +383,27 @@
             "readonly": {
               "type": "boolean",
               "description": "可选：本次只要调研/分析，不改任何东西。项目无 auto 授权时必须传 true，否则会被拒"
+            },
+            "acceptance": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "可选但强烈建议：逐条可验收的完成判据（如「pytest 全绿」「导出的 CSV 含 42 个 SKU 真实报价」）。子智能体必须在 REPORT 行给出逐条证据，否则汇报会被降级为 blocked"
+            },
+            "budget": {
+              "type": "object",
+              "description": "可选：给这个子智能体的预算上限，超出会提前停止并报 failed，不会被当成已完成",
+              "properties": {
+                "max_tool_calls": {
+                  "type": "integer",
+                  "description": "最多工具调用次数"
+                },
+                "max_seconds": {
+                  "type": "integer",
+                  "description": "最长运行秒数"
+                }
+              }
             }
           },
           "required": [

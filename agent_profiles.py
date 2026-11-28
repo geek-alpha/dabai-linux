@@ -420,8 +420,13 @@ def _denied(name: str, deny: list[str]) -> bool:
     return False
 
 
-def resolve_tools(profile: dict | None, all_tools: list[dict]) -> list[dict]:
-    """按档案过滤工具定义。profile 为空 → 原样返回（与旧行为完全一致）。"""
+def resolve_tools(profile: dict | None, all_tools: list[dict],
+                  extra_skills=None) -> list[dict]:
+    """按档案过滤工具定义。profile 为空 → 原样返回（与旧行为完全一致）。
+
+    `extra_skills` 是额外的「允许常驻」技能（当前用于项目 skills_allow）：
+    它们可以不在档案的技能白名单里，但项目已经明确要求常驻，不能被档案再筛掉。
+    """
     if not profile:
         return all_tools
     deny = [str(x) for x in (profile.get("deny_tools") or [])]
@@ -430,7 +435,7 @@ def resolve_tools(profile: dict | None, all_tools: list[dict]) -> list[dict]:
     smap = skill_tool_map()
     skill_tools = all_skill_tools()
     allowed_skill_tools: set[str] = set()
-    for s in list(skills) + list(ALWAYS_SKILLS):
+    for s in list(skills) + list(ALWAYS_SKILLS) + list(extra_skills or []):
         allowed_skill_tools.update(smap.get(s) or [])
     out = []
     for t in all_tools:

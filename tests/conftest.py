@@ -20,6 +20,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import pytest
+
 _MIN_FREE_BYTES = 2 * 1024 ** 3
 _SUBDIR = "dabai-pytest"
 
@@ -51,3 +53,17 @@ def pytest_configure(config):
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(root)
     # 让测试代码里直接调 tempfile 的路径也落在同一块盘上
     os.environ.setdefault("TMPDIR", str(root))
+
+
+@pytest.fixture(autouse=True)
+def _tool_gate_without_project_scope(monkeypatch):
+    """测试不跟本机的 project_session.json 走。
+
+    永久白名单键现在带项目前缀；若测试机正好「进入」了某个项目，
+    所有断言精确键（tool:todo_delete）的用例都会因前缀漂移而失败。
+    """
+    try:
+        import tool_gate
+    except Exception:
+        return
+    monkeypatch.setattr(tool_gate, "_PID_OVERRIDE", "", raising=False)

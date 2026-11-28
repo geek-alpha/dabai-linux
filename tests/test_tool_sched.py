@@ -111,12 +111,16 @@ def test_key_normalizes_path():
 def test_key_uses_any_path_alias():
     k1 = resource_key("code_edit", {"target": "/x.py"})
     k2 = resource_key("code_edit", {"path": "/x.py"})
-    assert k1 == k2 == ("path", os.path.normcase("/x.py"))
+    # 键会先 abspath 再 normcase：Windows 上 "/x.py" 实际归一成 "C:\\x.py"
+    assert k1 == k2 == ("path", os.path.normcase(os.path.abspath("/x.py")))
 
 
 def test_key_multiple_paths_sorted_tuple():
+    def _k(p):
+        return os.path.normcase(os.path.abspath(p))
+
     k = resource_key("code_patch", {"files": "/z.py\n/a.py"})
-    assert k == ("paths", (os.path.normcase("/a.py"), os.path.normcase("/z.py")))
+    assert k == ("paths", (_k("/a.py"), _k("/z.py")))
 
 
 def test_key_unknown_scope_is_exclusive():

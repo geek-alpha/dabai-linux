@@ -31,6 +31,36 @@ logger = logging.getLogger("tool_gate")
 BASE_DIR = Path(__file__).parent.resolve()
 _SETTINGS_PATH = BASE_DIR / "settings.json"
 
+# 项目作用域覆盖：None = 跟随当前项目（project_session）；"" 或其他 = 钉死。
+# 测试把它固定成空串，避免本机 project_session.json 让永久白名单键漂移。
+_PID_OVERRIDE = None
+
+
+def _project_prefix() -> str:
+    """永久白名单的项目前缀：项目里的「总是允许」不能带到别的项目。
+
+    授权粒度除了「动作」，还得有「在哪」。用户对 A 项目点过「总是允许删除
+    临时文件」，不等于同意在 B 项目也这么干——两个项目的风险边界不同。
+    未进入项目时返回空串（通用助手沿用原来的全局键）。
+    """
+    pid = _PID_OVERRIDE
+    if pid is None:
+        try:
+            from harness.project_session import project_id
+            pid = project_id()
+        except Exception:
+            pid = ""
+    pid = "".join(c for c in str(pid or "") if c.isalnum() or c in "-_.")[:40]
+    return f"proj:{pid}|" if pid else ""
+
+
+def _split_scope(key: str) -> tuple:
+    """把 `proj:<id>|<原键>` 拆成 (项目id, 原键)；无前缀返回 ("", key)。"""
+    if key.startswith("proj:") and "|" in key:
+        head, rest = key.split("|", 1)
+        return head[5:], rest
+    return "", key
+
 
 def perm_key(tool_name: str, arguments: dict) -> str:
     """永久白名单键：按『动作签名』归类，而不是按『危险模式』整类放行。
@@ -52,12 +82,12 @@ def perm_key(tool_name: str, arguments: dict) -> str:
     可在管理面板用 remove_permanent 清掉。
     """
     if tool_name in HIGHRISK_TOOLS:
-        return f"tool:{tool_name}"
+        return f"{_project_prefix()}tool:{tool_name}"
     if tool_name in _SHELL_TOOLS:
         cmd = _shell_arg(arguments)
         for i, pat in enumerate(_HIGHRISK_SHELL_PATTERNS):
             if pat.search(cmd):
-                return f"shell:{i}:{signature(tool_name, arguments)}"
+                return f"{_project_prefix()}shell:{i}:{signature(tool_name, arguments)}"
     return ""
 
 
@@ -85,6 +115,7 @@ def save_permanent(key: str, tool_name: str, reason: str) -> bool:
         allow[key] = {
             "tool": tool_name,
             "reason": reason[:60],
+            "project": _split_scope(key)[0],
             "at": int(time.time()),
         }
         with open(_SETTINGS_PATH, "w", encoding="utf-8") as f:
@@ -134,20 +165,22 @@ def remove_permanent(key: str) -> bool:
 
 def _perm_desc(key: str, meta: dict) -> str:
     """把 perm_key / 元信息翻译成人话，给管理面板的行内说明。"""
+    pid, bare = _split_scope(key)
+    scope = f"项目 {pid} 内：" if pid else ""
     tool = str(meta.get("tool") or "")
-    if key.startswith("tool:"):
-        return f"工具 {tool}：同类不可逆操作不再询问"
-    if key.startswith("shell:"):
-        parts = key.split(":", 2)
+    if bare.startswith("tool:"):
+        return f"{scope}工具 {tool}：同类不可逆操作不再询问"
+    if bare.startswith("shell:"):
+        parts = bare.split(":", 2)
         if len(parts) == 3:
-            return f"shell 第 {parts[1]} 条危险模式的具体命令：不再询问"
+            return f"{scope}shell 第 {parts[1]} 条危险模式的具体命令：不再询问"
         # 旧格式（无签名）：整类放行，已不再生效
-        return f"shell 第 {key.split(':', 1)[1]} 条危险模式整类放行（旧格式，已失效）"
-    if key.startswith("overwrite:"):
-        if key.count(":") >= 2:
-            return f"工具 {tool} 对同一文件的覆盖：不再询问"
-        return f"工具 {tool} 带覆盖/强推参数整类放行（旧格式，已失效）"
-    return f"永久信任 {tool or key}"
+        return f"{scope}shell 第 {bare.split(':', 1)[1]} 条危险模式整类放行（旧格式，已失效）"
+    if bare.startswith("overwrite:"):
+        if bare.count(":") >= 2:
+            return f"{scope}工具 {tool} 对同一文件的覆盖：不再询问"
+        return f"{scope}工具 {tool} 带覆盖/强推参数整类放行（旧格式，已失效）"
+    return f"{scope}永久信任 {tool or bare}"
 
 
 # ---------- 高危工具：判据只有一条 —— 出事能不能收回来 ----------

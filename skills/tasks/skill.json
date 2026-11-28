@@ -802,12 +802,42 @@
               },
               "description": "验收判据：逐条能被证据证明的完成标准，如 [\"导出 CSV 含 42 个 SKU 真实报价\", \"pytest 全绿\"]。必填——没有判据就没法验收"
             },
+            "verify": {
+              "type": "string",
+              "description": "验收命令：一条能直接跑出客观结果的命令（pytest / npm test / 脚本入口）。大任务必填；用户没给就自己定一条，别留空——否则收尾只能靠「我觉得做完了」"
+            },
+            "layout": {
+              "type": "string",
+              "description": "目录/文件结构与模块间接口约定（大任务必填）：写清各文件职责、关键类/函数签名与数据格式。派发的子智能体会共用这套约定，不写各写各的必然对不上"
+            },
             "steps": {
               "type": "array",
               "items": {
-                "type": "string"
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "step": {
+                        "type": "string"
+                      },
+                      "depends_on": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer"
+                        },
+                        "description": "依赖的步骤序号（1-based）；依赖没完成时该步不许开工/收尾"
+                      }
+                    },
+                    "required": [
+                      "step"
+                    ]
+                  }
+                ]
               },
-              "description": "首版步骤（可选，3~8 步）；之后用 task_step 推进"
+              "description": "首版步骤（可选，3~8 步）：[\"步骤1\", {\"step\":\"步骤2\",\"depends_on\":[1]}]；之后用 task_step 推进"
             },
             "questions": {
               "type": "array",
@@ -874,7 +904,15 @@
               "items": {
                 "type": "object"
               },
-              "description": "整份替换步骤：[{step, status}]（可选）"
+              "description": "整份替换步骤：[{step, status, depends_on:[1]}]；depends_on 表达 1-based 依赖，依赖没完成的步骤不许开工/收尾（可选）"
+            },
+            "verify": {
+              "type": "string",
+              "description": "补写/更新验收命令（可直接执行的命令）；摘要提示「缺验收命令」时用它补上"
+            },
+            "layout": {
+              "type": "string",
+              "description": "补写/更新目录与接口约定（派发的子智能体会共用）"
             }
           }
         }

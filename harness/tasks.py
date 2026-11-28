@@ -30,6 +30,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import time
 import traceback
 import uuid
@@ -71,6 +72,7 @@ DEFAULT_CFG = {
     "llm_budget": 40,                 # 单个流程 llm 步骤调用总量上限（防反思/循环失控）
     "reflection_cap": 3,              # 单个流程失败反思(重规划)次数上限
     "result_guard": True,             # 结果反查：工具正常返回错误文案 → 按失败处理
+    "default_gate": True,              # 默认证据门：成功必须有产出证据（退出码/非空），声明式成功不算
     "expect_verify": True,            # expect 语义校验：关键步骤结果由 LLM 复核是否答到点上
     "planner_critique": True,         # 规划器自评：规划后再过一遍批评/修订
     "history_cap": 300,               # 内存中保留的终态任务条数
@@ -93,6 +95,45 @@ _RESULT_GUARD_PATTERNS = (
     "不存在或未加载", "不存在或未启用", "已禁用（可在", "工具不存在",
     "执行超时（>", "执行失败:", "处理器未注册",
 )
+
+# 系统级失败证据：调用带着一个正常字符串回来，但内容证明它没干成事。
+# 判据优先取退出码（确定性证据）；输出为空不算失败——mkdir/rm 这类工具成功时本就没有输出。
+_SYS_FAIL_PATTERNS = (
+    "不是内部或外部命令", "is not recognized as an internal or external command",
+    "系统找不到指定的路径", "系统找不到指定的文件",
+    "No such file or directory", "command not found",
+    "Traceback (most recent call last)",
+)
+_EXIT_RE = re.compile(r"\[exit=(-?\d+)\]")
+
+
+def _gate_result(result: Any) -> Optional[str]:
+    """默认证据门：返回失败原因，None 表示通过。
+
+    成功的定义是「有证据表明产出了东西」，不是「函数返回了」。声明式成功是假绿灯的源头：
+    echo 失败、路径不存在、命令不存在，都会带着一个漂亮字符串正常返回，流程一路全绿，
+    产出却是垃圾，而且下游拿到它当事实继续推理。
+    """
+    if result is None:
+        return "结果为空（None）"
+    if not isinstance(result, str):
+        return None
+    text = result.strip()
+    m = _EXIT_RE.search(text)
+    if m:
+        try:
+            code = int(m.group(1))
+        except ValueError:
+            code = 0
+        if code != 0:
+            return f"命令退出码 {code}：{_short(text, 160)}"
+        return None    # 退出码 0 是硬证据，输出为空也算成功
+    if not text:
+        return "结果为空"
+    for p in _SYS_FAIL_PATTERNS:
+        if p in text:
+            return f"结果含系统级失败证据（{p}）：{_short(text, 140)}"
+    return None
 
 
 class TaskSystemError(Exception):
@@ -424,7 +465,7 @@ class TaskSystem:
             if nm in skip:
                 continue  # 规划业务动作，不规划任务系统自身
             desc = (fn.get("description") or "").strip().replace("\n", " ")
-            lines.append(f"- {nm}: {desc[:90]}")
+            lines.append(f"- {nm}: {desc[:60]}")
         tool_doc = "\n".join(lines) or "（无工具）"
         prompt = (
             f"用户的简短请求：{goal}\n"
@@ -700,6 +741,28 @@ class TaskSystem:
             else:
                 raise TaskSystemError(f"步骤 {sid}: 未知动作 {act!r}（支持 tool/llm/batch/handler）")
             norm.append(item)
+        # 数据引用即依赖：prompt/args 里出现 {{x.result}} 就说明这一步要读 x 的产出。
+        # 只认显式 deps 会让它和 x 并行派发，而模板解析发生在派发那一刻（见流程主循环），
+        # 取到 None 后 json.dumps 成字符串 "null" 静默注入——不报错、跑完了、结果是垃圾。
+        def _template_refs(v, out: set) -> None:
+            if isinstance(v, str):
+                for m in TEMPLATE_RE.finditer(v):
+                    out.add(m.group(1))
+            elif isinstance(v, dict):
+                for x in v.values():
+                    _template_refs(x, out)
+            elif isinstance(v, list):
+                for x in v:
+                    _template_refs(x, out)
+
+        for s in norm:
+            refs: set = set()
+            for key in ("prompt", "system", "args", "items"):
+                _template_refs(s.get(key), refs)
+            for r in refs:
+                # 自引用不是依赖（执行期只会读到自己的旧值），也不该由此成环
+                if r != s["id"] and r in seen and r not in s["deps"]:
+                    s["deps"].append(r)
         # 依赖存在性 + 环检测（Kahn）
         for s in norm:
             for d in s["deps"]:
@@ -819,10 +882,20 @@ class TaskSystem:
             pass
 
     def _tool_catalog(self) -> dict:
-        """工具目录：name → function 定义（来自 harness 技能/插件注册的全部工具）。"""
+        """工具目录：name → function 定义（来自 harness 技能/插件注册的全部工具）。
+
+        必须含渐进披露（on_demand）技能的工具：collect_tool_specs 在渐进模式下只给常驻
+        工具，规划器/校验器据此会把 code_search 这类按需技能工具判成「不存在」而拒绝提交。
+        执行端不受影响——tool_owner 会自行补齐索引，断点只在这一张目录表。
+        """
         try:
             cat = {}
-            for spec in (self.harness.collect_tool_specs() or []):
+            specs = list(self.harness.collect_tool_specs() or [])
+            try:
+                specs += list(self.harness.skills.tool_specs() or [])
+            except Exception:
+                pass
+            for spec in specs:
                 fn = (spec or {}).get("function") or {}
                 nm = fn.get("name")
                 if nm:
@@ -981,6 +1054,12 @@ class TaskSystem:
             result = await asyncio.wait_for(
                 self._execute(t),
                 timeout=t.timeout or self._cfg["default_timeout"])
+            # 默认证据门：先判「有没有产出」，再判「产出对不对」（后者靠 expect）
+            if self._cfg.get("default_gate", True):
+                gate_msg = _gate_result(result)
+                if gate_msg:
+                    await self._leaf_failed(t, gate_msg)
+                    return
             # 结果反查：工具/技能以正常返回值夹带系统级错误文案 → 视为失败
             if self._cfg.get("result_guard", True) and isinstance(result, str) \
                     and any(p in result for p in _RESULT_GUARD_PATTERNS):

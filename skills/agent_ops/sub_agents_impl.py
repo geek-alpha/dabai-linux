@@ -37,6 +37,22 @@ def _detect_horizon(args: dict, task: str) -> str:
     return max(hits, key=len) if hits else ""
 
 
+def _norm_acceptance(raw) -> list:
+    """验收判据归一化：字符串或 {text} 都收，最多 12 条（与主控任务账本同口径）。"""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        text = str((item or {}).get("text") if isinstance(item, dict) else item or "").strip()
+        if text:
+            out.append(text[:200])
+        if len(out) >= 12:
+            break
+    return out
+
+
 def sub_agent_spawn(args: dict) -> str:
     task = str(args.get("task") or "").strip()
     if not task:
@@ -46,6 +62,12 @@ def sub_agent_spawn(args: dict) -> str:
     profile = str(args.get("profile") or "").strip()
     horizon = _detect_horizon(args, task)
     readonly = bool(args.get("readonly") or args.get("read_only"))
+    acceptance = _norm_acceptance(args.get("acceptance"))
+    budget = args.get("budget") if isinstance(args.get("budget"), dict) else {}
+    if not budget:
+        budget = {"max_tool_calls": args.get("max_tool_calls"),
+                  "max_seconds": args.get("max_seconds")}
+    budget = {k: v for k, v in budget.items() if v}
     who = ""
     if profile:
         try:
@@ -65,8 +87,10 @@ def sub_agent_spawn(args: dict) -> str:
         "profile": profile,
         "horizon": horizon,
         "mandate_readonly": readonly,
+        "contract": {"acceptance": acceptance, "budget": budget},
         "message": f"已下发子智能体{who}：「{title or task[:40]}」。子智能体在后台自主执行，"
                    "做完会自动向你汇报；可用 sub_agents_list 随时查看有哪些子进程在干活。"
+        + (f"（验收判据 {len(acceptance)} 条，按证据汇报）" if acceptance else "")
         + (f"（绑定长期项目 {horizon}，只读模式）" if readonly and horizon else ""),
     }, ensure_ascii=False)
 
@@ -122,6 +146,15 @@ def sub_agent_status(args: dict) -> str:
     s = w.snapshot(full=True)
     lines = [f"🧠 子智能体 [{s['id']}]：「{s['title']}」—— {s['status_label']}",
              f"任务：{s['task'][:200]}"]
+    _c = s.get("contract") or {}
+    if _c.get("acceptance"):
+        lines.append(f"交付契约：{len(_c['acceptance'])} 条验收判据（结论需逐条证据）")
+        lines += [f"  □ {a[:120]}" for a in _c["acceptance"][:6]]
+    if _c.get("max_tool_calls") or _c.get("max_seconds"):
+        lines.append(f"预算：工具 {s.get('tool_calls_used', 0)}/{_c.get('max_tool_calls') or '不限'}"
+                     + (f"，时长上限 {int(_c['max_seconds']) // 60} 分钟" if _c.get("max_seconds") else ""))
+    if s.get("stop_reason"):
+        lines.append(f"⚠ 提前终止：{s['stop_reason']}（本次未完成，不能按已完成采信）")
     if s.get("profile"):
         lines.insert(1, f"档案：{s['profile']}（决定它的提示词/技能/工具/模型）")
     rp = s.get("report") or {}

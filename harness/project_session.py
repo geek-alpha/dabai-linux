@@ -176,6 +176,74 @@ def active() -> dict:
     return d
 
 
+# 接受 root 参数的代码/命令类工具：进入项目后由上下文总线统一补根，
+# 模型不必每次自己记得传绝对路径（忘了就写到大白自己的目录里）。
+ROOTED_TOOLS = frozenset({
+    "code_read", "code_edit", "code_patch", "code_append", "code_create_file",
+    "code_search", "code_list_files", "code_locate", "code_analyze", "code_deps",
+    "code_graph", "code_map", "code_verify", "code_smoke", "code_test", "code_review",
+    "code_git_status", "code_git_diff", "code_git_log", "code_git_blame",
+    "shell_run", "run_shell", "shell", "exec", "sh",
+    "find_file", "search_text", "list_files", "read_lines",
+    "git_status", "git_diff", "system_check",
+})
+
+
+def project_id() -> str:
+    """当前项目 id；没进入项目返回空串。"""
+    return str(active().get("id") or "")
+
+
+def project_root(pid: str = "") -> str:
+    """当前项目的代码根；没进入项目/档案缺 root 返回空串。
+
+    这是「进入项目」真正生效的接线点：工具相对路径默认落到这里，而不是
+    进程 cwd——否则进入项目只是一段提示词，写文件还是写到大白自己的目录。
+    """
+    pid = pid or project_id()
+    if not pid:
+        return ""
+    p = profiles().get(pid) or {}
+    raw = str(p.get("root") or "").strip()
+    if not raw:
+        return ""
+    try:
+        d = os.path.expanduser(raw)
+        return os.path.abspath(d) if os.path.isdir(d) else ""
+    except Exception:
+        return ""
+
+
+def context() -> dict:
+    """项目上下文总线：工具 / 任务账本 / 子智能体共用的一份事实。"""
+    pid = project_id()
+    p = (profiles().get(pid) or {}) if pid else {}
+    return {
+        "id": pid,
+        "root": project_root(pid),
+        "run": str(p.get("run") or ""),
+        "verify": str(p.get("verify") or ""),
+        "skills_allow": list(p.get("skills_allow") or []),
+        "active": bool(pid),
+    }
+
+
+def with_root(tool_name: str, arguments, root: str = ""):
+    """给接受 root 的工具补项目根；显式传了 root 就不覆盖（子智能体/临时目录）。"""
+    if not isinstance(arguments, dict):
+        return arguments
+    if str(arguments.get("root") or "").strip():
+        return arguments
+    if tool_name not in ROOTED_TOOLS:
+        return arguments
+    root = str(root or project_root()).strip()
+    if not root:
+        return arguments
+    out = dict(arguments)
+    out["root"] = root
+    return out
+
+
 def _age_text(since: str) -> str:
     try:
         t = time.mktime(time.strptime(str(since)[:19], "%Y-%m-%dT%H:%M:%S"))

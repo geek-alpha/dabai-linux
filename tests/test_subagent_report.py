@@ -6,6 +6,7 @@
 和每轮注入的运行状态（只解析不使用等于没做）。
 """
 import asyncio
+import os
 import sys
 import time
 from pathlib import Path
@@ -131,3 +132,72 @@ def test_ready的不进等你决定(mgr):
     w.updated_at = time.time()
     mgr._workers[w.id] = w
     assert mgr.active_text() == ""
+
+
+# ---------- 交付证据抽查：报 ready 时点名的文件必须真的在磁盘上 ----------
+
+def test_claim_paths只认像路径的交付物():
+    got = S.claimed_paths(
+        "产物 out/x.png，见 http://a.com/b.png，配置 settings.json，脚本 scripts/run.py:12",
+        "/repo")
+    names = {os.path.basename(p) for p in got}
+    assert "x.png" in names and "run.py" in names
+    assert "b.png" not in names, "URL 不是交付物"
+    assert "settings.json" not in names and "a.py" not in names, "裸文件名信息量太低，误报代价更大"
+
+
+def test_ready但点名的文件都不存在降级blocked(mgr, tmp_path):
+    w = S.SubAgent("t", "写文件", ws=str(tmp_path),
+                   extra={"contract": {"acceptance": ["产出 a.py"]}})
+    asyncio.run(mgr._finish(
+        w, S.ST_DONE,
+        result=f"写好了\nREPORT: ready | 已写 | {tmp_path / 'a.py'}"))
+    assert w.report["stage"] == S.RP_BLOCKED
+    assert "a.py" in w.report["detail"]
+
+
+def test_ready且点名的文件存在保持ready(mgr, tmp_path):
+    f = tmp_path / "done.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    w = S.SubAgent("t", "写文件", ws=str(tmp_path),
+                   extra={"contract": {"acceptance": ["产出 done.py"]}})
+    asyncio.run(mgr._finish(w, S.ST_DONE, result=f"完成\nREPORT: ready | 已写 | {f}"))
+    assert w.report["stage"] == S.RP_READY
+
+
+def test_无验收判据时纯文本结论不抽查(mgr, tmp_path):
+    """没契约的调研类任务允许只交结论，不能因为提到一个路径就判未完成。"""
+    w = S.SubAgent("t", "调研", ws=str(tmp_path))
+    asyncio.run(mgr._finish(
+        w, S.ST_DONE, result=f"看过了\nREPORT: ready | 查完 | {tmp_path / 'nope.py'}"))
+    assert w.report["stage"] == S.RP_READY
+
+
+def test_ready但没点名文件不降级(mgr, tmp_path):
+    """验收判据不一定落成文件（跑通测试、答出结论），无声明时不做存在性判断。"""
+    w = S.SubAgent("t", "跑测试", ws=str(tmp_path),
+                   extra={"contract": {"acceptance": ["pytest 全绿"]}})
+    asyncio.run(mgr._finish(
+        w, S.ST_DONE, result="跑完了\nREPORT: ready | 全绿 | 271 passed"))
+    assert w.report["stage"] == S.RP_READY
+
+
+# ---------- 项目契约注入：并行子智能体共用同一套目录/接口与验收命令 ----------
+
+def test_project_contract_injected(monkeypatch):
+    from harness import task_context as tc
+    monkeypatch.setattr(tc, "current_task", lambda: {
+        "goal": "做报价导出",
+        "acceptance": [{"text": "CSV 含 42 行真实报价"}],
+        "layout": "src/store.py：数据层\nsrc/api.py：接口，返回 dict",
+        "verify": "pytest -q tests/",
+    })
+    text = S._project_contract_text()
+    assert "src/store.py" in text and "src/api.py" in text
+    assert "pytest -q tests/" in text and "CSV 含 42 行真实报价" in text
+
+
+def test_project_contract_empty_without_task(monkeypatch):
+    from harness import task_context as tc
+    monkeypatch.setattr(tc, "current_task", lambda: None)
+    assert S._project_contract_text() == ""

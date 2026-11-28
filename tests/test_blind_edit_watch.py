@@ -342,6 +342,25 @@ def test_blind_edit_hint_names_file_span_and_next_step():
     assert "code_read" in out, "必须给出下一步动作，否则只是报错"
 
 
+def test_blind_edit_hint_no_none_span_for_text_mode():
+    """无行号目标（文本/patch/多文件）不许印「第 None 行」。
+
+    来源是实测：`_edit_targets_of` 对文本模式和 code_patch 一律返回 (f, None, None)，
+    旧提示直接 `f"{s} 行"` 拼出「第 None 行」——既没说清位置，又把一个不存在的行号
+    递回去当核对目标。这类模式的保护在 old 逐字符匹配和 patch 上下文里，措辞得换。
+    """
+    mod = _load_agent()
+    s = _mk()
+    w = mod.AIAgent._watch_read_edit
+    h = mod.AIAgent._blind_edit_hint
+    w(s, "code_edit", {"file": "a/b/c.py", "old": "x", "new": "y"})
+    out = h(s)
+    assert out, "文本模式的盲改同样要出声（闸门不拦它，提示是唯一出口）"
+    assert "None" not in out, f"不许印 None 行号，实际：{out}"
+    assert "c.py" in out, f"必须点出文件名，实际：{out}"
+    assert "code_read" in out, "必须给出下一步动作，否则只是报错"
+
+
 def test_blind_edit_hint_fires_once_per_round():
     mod = _load_agent()
     s = _mk()

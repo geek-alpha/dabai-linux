@@ -197,7 +197,8 @@ def test_record_turn_metrics_flush_carries_outcome():
     src = (BASE / "agent.py").read_text(encoding="utf-8")
     assert "def _record_turn_metrics():" in src, "agent.py 里找不到 _record_turn_metrics"
     i = src.index("def _record_turn_metrics():")
-    m = re.search(r"_gene_flush_exposure\(\s*\{(.*?)\}\s*\)", src[i:i + 3000], re.S)
+    # 允许 dict 之后继续跟别的关键字实参（feedback=... 等）：这里只管结局字段有没有字面传进去
+    m = re.search(r"_gene_flush_exposure\(\s*\{(.*?)\}\s*[,)]", src[i:i + 3000], re.S)
     assert m, "_record_turn_metrics 里 flush 必须带本轮 metrics 实参（字面 dict）"
     for field in ("tool_rounds", "tool_errors", "tool_calls", "duration_ms"):
         assert field in m.group(1), f"结局字段 {field} 必须进流水，否则因变量算不出来"

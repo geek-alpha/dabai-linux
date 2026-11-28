@@ -158,3 +158,81 @@ def test_spill_falls_back_to_global_without_task(root, tmp_path, monkeypatch):
     assert path and os.path.dirname(path) == str(global_dir)
     assert os.path.exists(path)
 
+
+# ---------------------------------------------------------------- P1/P2：交接与依赖
+
+def test_step_deps_gate_order(root):
+    """依赖没完成的步骤不许开工/收尾——DAG 顺序要由账本兜住。"""
+    tc._do_open({"goal": "g", "acceptance": ["a"],
+                 "steps": ["底层", {"step": "上层", "depends_on": [1]}]})
+    out = tc._do_step({"index": 2, "status": "in_progress"})
+    assert "依赖第 1 步" in out
+    tc._do_step({"index": 1, "status": "in_progress"})
+    tc._do_step({"index": 1, "status": "completed"})
+    assert "进行中" in tc._do_step({"index": 2, "status": "in_progress"})
+
+
+def test_ready_steps_and_parallel_digest(root):
+    """无依赖的步骤要能被标成「可并行」，否则任务级并行永远打不开。"""
+    tc._do_open({"goal": "g", "acceptance": ["a"],
+                 "steps": [{"step": "A"}, {"step": "B"},
+                           {"step": "C", "depends_on": [1]}]})
+    task = tc.current_task()
+    assert [i for i, _ in tc.ready_steps(task)] == [1, 2]
+    assert "可并行" in tc.header_digest()
+
+
+def test_step_dep_cycle_rejected(root):
+    out = tc._do_open({"goal": "g", "acceptance": ["a"],
+                       "steps": [{"step": "A", "depends_on": [2]},
+                                 {"step": "B", "depends_on": [1]}]})
+    assert "成环" in out
+    assert tc.current_task() is None
+
+
+def test_digest_next_step_when_idle(root):
+    tc._do_open({"goal": "g", "acceptance": ["a"],
+                 "steps": [{"step": "A"}, {"step": "B", "depends_on": [1]}]})
+    assert "下一步" in tc.header_digest()
+
+
+def test_hold_reason_survives_and_clears(root):
+    """「为什么停下」要跨会话可见；一旦真推进就该清掉，不能一直挂着。"""
+    tid = tc.auto_open("把报价导出成 CSV")
+    assert tc.auto_hold(tid, "验证未通过且自动返工未收敛")
+    assert "待续" in tc.header_digest()
+    assert "待续原因" in tc._do_read({"section": "head"})
+    tc._do_step({"id": tid, "accept": 1, "evidence": "shell_run: ok"})
+    assert "待续" not in tc.header_digest()
+
+
+# ---------------------------------------------------------------- 项目契约：验收命令 + 目录/接口约定
+
+def test_open_records_verify_and_layout(root):
+    out = _open(verify="pytest -q tests/",
+                layout="src/store.py：数据层\nsrc/api.py：接口，返回 dict")
+    task = tc.current_task()
+    assert task["verify"] == "pytest -q tests/"
+    assert "src/api.py" in task["layout"]
+    assert "验收命令" in out and "目录/接口约定已记录" in out
+    # 有验收命令就不再每轮催
+    assert "缺验收命令" not in tc.header_digest()
+    head = tc._do_read({"section": "head"})
+    assert "pytest -q" in head and "src/store.py" in head
+
+
+def test_digest_nags_missing_verify_on_multistep(root):
+    """多步任务却没有可执行验收命令 → 每轮摘要提醒，直到补上。"""
+    _open(steps=["一", "二", "三"])
+    assert "缺验收命令" in tc.header_digest()
+
+
+def test_step_can_backfill_verify_and_layout(root):
+    """闸门/摘要提示后可直接补写，不必重开任务。"""
+    _open(steps=["一", "二", "三"])
+    out = tc._do_step({"verify": "npm test", "layout": "src/ 放源码"})
+    assert "验收命令已更新" in out and "目录/接口约定已更新" in out
+    task = tc.current_task()
+    assert task["verify"] == "npm test" and task["layout"] == "src/ 放源码"
+    assert "缺验收命令" not in tc.header_digest()
+

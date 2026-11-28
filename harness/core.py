@@ -330,6 +330,32 @@ SKILL_HELP_TOOL = {
     }
 }
 
+# 内置 skill_find 工具：技能规模上来后，system prompt 不再全量罗列技能名，
+# 模型先用本工具按关键词检索候选，再 skill_help 加载。纯本地打分，不依赖外部服务。
+SKILL_FIND_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "skill_find",
+        "description": ("按关键词检索技能（Skill）。技能很多时 system prompt 只给能力域摘要，"
+                        "先在这里按技能名/用途/工具名找候选，再 skill_help 加载。"
+                        "拿不准某项能力由谁提供时也可以先用它找。"),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "要找的能力或关键词，如「改代码」「发飞书」「下载视频」。",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回几个技能（默认 5，上限 20）。",
+                },
+            },
+            "required": ["query"]
+        }
+    }
+}
+
 # 内置 context_read 工具：常驻状态段的「按需读全文」入口（与 skill_help 同构）。
 # 长期事业/经验库/信条/联邦来信四段不再把截断正文每轮常驻，只留一行摘要；
 # 要看具体判据/命令时按需拉。渲染在 harness/self_state.py（只读，不写台账）。
@@ -661,20 +687,35 @@ class Harness:
             pass
         return False
 
+    def _project_skills_allow(self) -> list:
+        """当前项目声明的技能白名单（project profile 的 skills_allow）。
+
+        未进入项目 / 未配置时返回空列表 = 不限制（行为与升级前一致）。"""
+        try:
+            from harness import project_session as _ps
+
+            return list(_ps.context().get("skills_allow") or [])
+        except Exception:
+            return []
+
     def collect_tool_specs(self) -> list:
         """返回全部启用技能/插件的 OpenAI 工具定义（agent 合并进 _all_tools）。
 
         渐进披露开启时：on_demand 技能的工具不注入（其用法经 skill_help 按需拉取），
         只返回 full 技能的工具 + 插件工具，大幅削减每轮固定注入的 schema 体积。
-        始终附带内置 skill_help 工具（唯一例外：已被某技能/插件占用同名工具时）。"""
+        项目 skills_allow 非空时，名单外技能一律按 on_demand 处理（见下）。
+        始终附带内置 skill_help / skill_find 工具（唯一例外：已被某技能/插件占用同名工具时）。"""
         self.ensure_loaded()
-        if self._progressive_enabled():
-            tools = self.skills.tool_specs_progressive() + self.plugins.tool_specs()
+        allow = self._project_skills_allow()
+        if self._progressive_enabled() or allow:
+            tools = self.skills.tool_specs_progressive(allow) + self.plugins.tool_specs()
         else:
             tools = self.skills.tool_specs() + self.plugins.tool_specs()
         names = {(t.get("function") or {}).get("name") for t in tools}
         if "skill_help" not in names:
             tools.append(SKILL_HELP_TOOL)
+        if "skill_find" not in names:
+            tools.append(SKILL_FIND_TOOL)
         if "context_read" not in names:
             tools.append(CONTEXT_READ_TOOL)
         if "project_session" not in names:
@@ -697,8 +738,9 @@ class Harness:
         完整 prompt；关闭时保持原有全量行为。与工具注册同步，避免「摘要常驻却调不出工具」。"""
         self.ensure_loaded()
         parts = []
-        if self._progressive_enabled():
-            sbrief = self.skills.brief_extras(active_skills)
+        allow = self._project_skills_allow()
+        if self._progressive_enabled() or allow:
+            sbrief = self.skills.brief_extras(active_skills, allow)
             if sbrief:
                 parts.append(sbrief)
             parts.append(PROGRESSIVE_HINT)
@@ -726,6 +768,9 @@ class Harness:
             if text is None:
                 return f"技能 {skill_name} 不存在或未加载（可用技能见 system prompt 的技能摘要）", "harness"
             return text, "harness"
+        if tool_name == "skill_find":
+            return self.skills.find(str(arguments.get("query") or ""),
+                                    arguments.get("limit") or 5), "harness"
         if tool_name == "context_read":
             from harness import self_state as _self_state
 

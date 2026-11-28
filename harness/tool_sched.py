@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -65,13 +66,146 @@ CACHEABLE_TOOLS = frozenset({
 # 路径类参数的候选键名：不同工具叫法不同，挨个试
 _PATH_KEYS = ("path", "file", "target", "root", "file_path", "filepath", "dir")
 
+# ---------- shell 命令级只读判定 ----------
+# 为什么往下拆一层：本模块原来的口径是「判不出资源键 → 独占」，于是 shell_run 一律
+# 独占一批。shell_run 是使用率最高的工具，这一条判定直接决定并行机制是否真的生效。
+# 实测代价：同一轮发 4 个互不相干的只读诊断命令，串行 12.7s，并行只要 3s。
+#
+# 判据只有一条：这条命令会不会改变磁盘/系统状态。会 → 独占；不会 → 可与其它只读并行。
+# 方向永远保守：认不出的程序、认不出的 git 子命令、带重定向/提权的命令，一律判「写」。
+_SHELL_TOOL_NAMES = frozenset({"shell_run", "run_shell", "shell", "bash", "sh"})
+
+# 明确不改变任何状态的程序。只放真正只读的：sort(-o 会写)、tee、awk(print>file)、
+# sed(-i 就地改)、find(-delete/-exec) 这些都有写路径，一律不放进来。
+_SHELL_RO_PROGS = frozenset({
+    "dir", "ls", "tree", "pwd", "cd", "echo",
+    "type", "cat", "head", "tail", "more", "less",
+    "findstr", "grep", "rg", "ack", "ag", "where", "which", "whereis", "locate",
+    "wc", "md5sum", "sha1sum", "sha256sum",
+    "diff", "fc", "uniq", "cut", "jq", "xxd", "od", "hexdump", "stat", "file",
+    "tasklist", "ps", "top", "free", "df", "du", "whoami", "hostname", "ver",
+    "systeminfo", "netstat", "ipconfig", "ping", "nslookup", "tracert", "pathping",
+    "date", "env", "printenv", "set", "uname", "id", "groups",
+})
+
+# git 只有这几个子命令只读；add/commit/push/checkout/reset/clean/stash 等照旧判写
+_GIT_RO_SUBS = frozenset({
+    "status", "diff", "log", "show", "branch", "remote", "rev-parse", "blame",
+    "ls-files", "ls-tree", "describe", "tag", "shortlog", "reflog", "cat-file",
+    "whatchanged", "config", "grep", "show-ref",
+})
+
+_SHELL_SPLIT_RE = re.compile(r"&&|\|\||[;|&\n]")
+# 重定向(<>)、提权/改环境/改注册表：出现即判写。2>&1 这类本进程重定向先剥掉再判。
+_SHELL_REDIR_STRIP_RE = re.compile(r"\d?>&\d")
+_SHELL_WRITE_RE = re.compile(r"[<>]|\bsudo\b|\bsetx\b")
+
+# ---------- python 解释器命令的只读判定 ----------
+# 为什么要往这一层挖：大白自己的高频命令几乎都是 `venv\Scripts\python.exe -c "..."`
+# 探查或 `python tools/xxx.py`。上一版把 python 一律判写，于是 shell 并行的命中率≈0——
+# 机制写好了、测试全绿，真实墙钟纹丝不动（实测 4 条探查命令仍串行 11.9s）。
+# 判据：只认 `-c` 内联代码，且代码里看不出写迹象；脚本文件 / -m 模块内容不可知，判写。
+_PY_INTERP_RE = re.compile(r"^(?:python|python3|py)(?:\.exe)?$", re.I)
+_PY_WRITE_HINTS = re.compile(
+    r"open\s*\([^)]*['\"][rwxa+]{1,3}['\"]"          # open(...,'w') / 'a' / 'x'
+    r"|write_text|write_bytes|\.unlink\s*\(|\.mkdir\s*\(|\.touch\s*\("
+    r"|\.rename\s*\(|\.replace\s*\(|rmtree|copyfile|copy2|\.write\s*\("
+    r"|shutil\.|subprocess|os\.system|os\.popen|os\.remove|os\.unlink"
+    r"|os\.rmdir|os\.mkdir|os\.makedirs|os\.rename|os\.chmod|os\.environ\s*\["
+    r"|pip\s+install",
+    re.I,
+)
+
 # 判定不出资源键时使用的「独占」键：带这个键的调用必须单独一批
 EXCLUSIVE = ("*",)
 
 
-def is_readonly(tool_name: str) -> bool:
-    """是否只读工具。未知工具一律视为「非只读」——保守优先。"""
-    return str(tool_name or "") in READONLY_TOOLS
+def _python_readonly(parts: Sequence[str]) -> bool:
+    """python 解释器命令是否只读：只认 `-c` 内联代码，且代码里看不出写操作。
+
+    脚本文件（python tools/x.py）和 -m 模块的内容在这里看不到，一律判写——
+    误判成只读的代价是两条写命令并行、数据被覆盖；漏判的代价只是慢一点。
+    """
+    for i in range(1, len(parts)):
+        tok = parts[i]
+        if tok == "-c":
+            code = " ".join(parts[i + 1:])
+            return bool(code.strip()) and not _PY_WRITE_HINTS.search(code)
+        if tok == "-m" or tok.startswith("-m"):
+            return False
+        if not tok.startswith("-"):
+            return False
+    return False
+
+
+def shell_readonly(command: Any) -> bool:
+    """这条 shell 命令是否只读（不改磁盘/系统状态）。
+
+    保守三原则：认不出的程序 → 写；认不出的 git 子命令 → 写；含重定向/提权 → 写。
+    用 && / || / ; / | 连接的每一段都必须过判，任何一段是写 → 整条判写。
+
+    例外只有一处：`python -c "<代码>"` 的代码体本身含 `;` / `|` 这类合法的 Python 语法，
+    不能被当成分隔符切碎（切碎后每段都是「认不出的程序」，整条就被误判成写）。
+    所以先按 && / || 切粗段，含 `-c` 的 python 粗段整体交给 _python_readonly。
+    """
+    cmd = str(command or "").strip()
+    if not cmd:
+        return False
+    probe = _SHELL_REDIR_STRIP_RE.sub("", cmd)
+    if _SHELL_WRITE_RE.search(probe):
+        return False
+    for chunk in re.split(r"&&|\|\|", probe):
+        head = chunk.split()
+        if not head:
+            continue
+        head_prog = os.path.basename(head[0]).lower()
+        if head_prog.endswith(".exe"):
+            head_prog = head_prog[:-4]
+        if _PY_INTERP_RE.match(head_prog):
+            if not _python_readonly(head):
+                return False
+            continue
+        for seg in _SHELL_SPLIT_RE.split(chunk):
+            parts = seg.split()
+            if not parts:
+                continue
+            prog = os.path.basename(parts[0]).lower()
+            if prog.endswith(".exe"):
+                prog = prog[:-4]
+            if _PY_INTERP_RE.match(prog):
+                if not _python_readonly(parts):
+                    return False
+            elif prog == "git":
+                sub = ""
+                for tok in parts[1:]:
+                    if not tok.startswith("-"):
+                        sub = tok.lower()
+                        break
+                if sub not in _GIT_RO_SUBS:
+                    return False
+            elif prog not in _SHELL_RO_PROGS:
+                return False
+    return True
+
+
+def is_readonly(tool_name: str, args: Any = None) -> bool:
+    """是否只读工具。未知工具一律视为「非只读」——保守优先。
+
+    两级判定：
+      · 工具名在 READONLY_TOOLS 里 → 只读（这些工具本身没有任何写路径）。
+      · shell 类工具且给了 args → 下沉到命令级判定（shell_readonly）。
+        不传 args 时 shell 一律按「非只读」处理：缓存等调用方拿不到命令内容，
+        宁可漏掉一次缓存/一次并行，也不能在写命令上暗示「可以并行」。
+    """
+    name = str(tool_name or "")
+    if name in READONLY_TOOLS:
+        return True
+    if args is not None and name in _SHELL_TOOL_NAMES:
+        cmd = ""
+        if isinstance(args, dict):
+            cmd = str(args.get("command") or args.get("cmd") or "")
+        return shell_readonly(cmd)
+    return False
 
 
 def _norm_path(p: Any) -> Optional[str]:
@@ -128,8 +262,8 @@ def plan(pending: Sequence[Tuple[int, str, Any]]) -> List[List[Tuple[int, str, A
         if len(items) <= 1:
             return [[it] for it in items]
 
-        readonly = [it for it in items if is_readonly(it[1])]
-        writers = [it for it in items if not is_readonly(it[1])]
+        readonly = [it for it in items if is_readonly(it[1], it[2])]
+        writers = [it for it in items if not is_readonly(it[1], it[2])]
 
         batches: List[List[Tuple[int, str, Any]]] = []
         if readonly:
@@ -165,7 +299,7 @@ def has_write_conflict(pending: Sequence[Tuple[int, str, Any]]) -> bool:
     供调用方快速判断：没有冲突就沿用原有的整批并行，有冲突才走分批路径。
     """
     try:
-        writers = [it for it in (pending or []) if not is_readonly(it[1])]
+        writers = [it for it in (pending or []) if not is_readonly(it[1], it[2])]
         if len(writers) <= 1:
             return False
         seen = set()

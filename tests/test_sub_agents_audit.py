@@ -120,7 +120,7 @@ def _mk_manager(monkeypatch, replies):
 
     mgr = mod.SubAgentManager.__new__(mod.SubAgentManager)
     monkeypatch.setattr(mgr, "_get_client", lambda prof=None: (None, "m"))
-    monkeypatch.setattr(mgr, "_tool_defs", lambda prof=None: [])
+    monkeypatch.setattr(mgr, "_tool_defs", lambda prof=None, task="": [])
 
     async def _noop(*a, **k):
         return None

@@ -6,7 +6,7 @@
   "author": "dabai",
   "enabled": true,
   "disclosure": "on_demand",
-  "prompt": "【技能 从零构建大型项目】用户要「从零做一个项目 / 大型功能 / 多模块系统」时，禁止直接开写：\n① project_spec_init(idea) —— 把想法拆成带 ID 的功能清单与模块划分（spec.json 是唯一真相源，SPEC.md 只是人读视图）；\n② 循环：project_next 取「当前模块」上下文 → 只实现该模块列出的文件 → 跑验收命令 → project_verify(module_id, evidence)；\n③ 收尾 project_matrix 核对覆盖率 100%、无「已实现未验收」。\n并行加速（可选，但大项目强烈建议）：project_dispatch 把「依赖就绪 + 写集互不相交」的多个模块派给配置好的子智能体并行做——派活前先用 agent_profile_list 看有哪些角色（coder/tester/researcher/writer），可按模块类型自动选人；子智能体交回「改动文件 + 验收命令 + 关键输出」四行回报，主智能体跑命令后统一 project_verify（不要让子智能体自己 verify）。\n省 token 的硬规则：\n- 需求只用 ID 引用（F-003 / M-002），不要把需求原文反复贴进上下文；\n- 一次只做一个模块，不要把所有模块的契约一次性读进来；\n- evidence 必须是真实命令输出，没跑就不许调 project_verify（工具会拒绝空证据）；\n- FAIL 时按返回的结构化反思改，同一错误连续两次就停下诊断根因，不要反复硬试。",
+  "prompt": "【技能 从零构建大型项目】用户要「从零做一个项目 / 大型功能 / 多模块系统」时，禁止直接开写：\n① project_spec_init(idea) —— 把想法拆成带 ID 的功能清单与模块划分（spec.json 是唯一真相源，SPEC.md 只是人读视图）；\n② 循环：project_next 取「当前模块」上下文 → 只实现该模块列出的文件 → 跑验收命令 → project_verify(module_id, evidence)；\n③ 收尾 project_matrix 核对覆盖率 100%、无「已实现未验收」。\n先斩后奏（用户只给一句话时）：按最合理的默认直接把 spec 建起来并开做，把技术选型与假设写进 SPEC.md/未决问题，不要停下来等确认；只有不可逆操作才停下问。\n并行加速（可选，但大项目强烈建议）：project_dispatch 把「依赖就绪 + 写集互不相交」的多个模块派给配置好的子智能体并行做——派活前先用 agent_profile_list 看有哪些角色（coder/tester/researcher/writer），可按模块类型自动选人；子智能体交回「改动文件 + 验收命令 + 关键输出」四行回报，主智能体跑命令后统一 project_verify（不要让子智能体自己 verify）。\n省 token 的硬规则：\n- 需求只用 ID 引用（F-003 / M-002），不要把需求原文反复贴进上下文；\n- 一次只做一个模块，不要把所有模块的契约一次性读进来；\n- evidence 必须是真实命令输出，没跑就不许调 project_verify（工具会拒绝空证据）；\n- FAIL 时按返回的结构化反思改，同一错误连续两次就停下诊断根因，不要反复硬试。",
   "tools": [
     {
       "type": "function",

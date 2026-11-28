@@ -11,6 +11,7 @@ import asyncio
 import difflib
 import fnmatch
 import json
+import locale
 import os
 import re
 import subprocess
@@ -83,6 +84,14 @@ def _run_shell_cmd(cmd: str, timeout: int, argv, cwd, run_id: str = "") -> str:
                 _CANCELLED.discard(run_id)
                 return f'$ {cmd}\n[已取消：命令未启动]'
     kw = pc.spawn_kwargs(new_group=True)
+    # 只给子进程配「locale 编码 + replace 容错」，不换编码 —— 这一点是实测踩出来的：
+    # 换成 utf-8 后，整棵进程树里仍假设 locale 的那一层（pytest 里 text=True 的
+    # subprocess 调用）解码即炸，15 个用例直接 TypeError；保持 locale 字节则两端都不用改。
+    # 代价是非 GBK 字符显示成 ?，换掉的是「一条命令整个崩掉」。
+    kw["env"] = dict(
+        os.environ,
+        PYTHONIOENCODING=f"{locale.getpreferredencoding(False) or 'utf-8'}:replace",
+    )
     try:
         if argv:
             p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE,

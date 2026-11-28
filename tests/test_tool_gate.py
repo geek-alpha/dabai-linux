@@ -261,6 +261,42 @@ def test_perm_key_普通工具无桶():
     assert tool_gate.perm_key("code_edit", {"file": "a.py"}) == ""
 
 
+# ---------------- 项目作用域：A 项目点过的「总是允许」不能带到 B 项目 -----------------
+
+def test_perm_key_按项目分域(monkeypatch):
+    monkeypatch.setattr(tool_gate, "_PID_OVERRIDE", "A")
+    ka = tool_gate.perm_key("todo_delete", {"task_id": "t1"})
+    assert ka == "proj:A|tool:todo_delete"
+    monkeypatch.setattr(tool_gate, "_PID_OVERRIDE", "B")
+    kb = tool_gate.perm_key("todo_delete", {"task_id": "t1"})
+    assert kb == "proj:B|tool:todo_delete" and kb != ka
+    # 未进入项目：沿用原来的全局键（通用助手行为不变）
+    monkeypatch.setattr(tool_gate, "_PID_OVERRIDE", "")
+    assert tool_gate.perm_key("todo_delete", {"task_id": "t1"}) == "tool:todo_delete"
+
+
+def test_shell键也带项目前缀(monkeypatch):
+    monkeypatch.setattr(tool_gate, "_PID_OVERRIDE", "A")
+    k = tool_gate.perm_key("shell_run", {"command": "rm -rf /tmp/x"})
+    assert k.startswith("proj:A|shell:")
+
+
+def test_项目白名单不会跨项目放行(monkeypatch):
+    monkeypatch.setattr(tool_gate, "_PID_OVERRIDE", "A")
+    key = tool_gate.perm_key("todo_delete", {"task_id": "t1"})
+    v, _, _ = evaluate("todo_delete", {"task_id": "t1"}, permanent={key})
+    assert v == "allow"
+    # 同一个动作到了 B 项目：A 的授权不成立，回到 ask（fail-closed）
+    monkeypatch.setattr(tool_gate, "_PID_OVERRIDE", "B")
+    v2, reason, _ = evaluate("todo_delete", {"task_id": "t1"}, permanent={key})
+    assert v2 == "ask" and reason
+
+
+def test_白名单说明带项目名():
+    d = tool_gate._perm_desc("proj:A|tool:todo_delete", {"tool": "todo_delete"})
+    assert "项目 A" in d and "不再询问" in d
+
+
 def test_永久白名单命中_直接放行():
     permanent = {"tool:todo_delete": 1}
     v, _, _ = evaluate("todo_delete", {"task_id": "t1"}, {}, {}, {}, permanent)
