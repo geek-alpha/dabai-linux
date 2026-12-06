@@ -104,7 +104,7 @@ def test_unblock恢复时重校验(ledger, capsys):
 
 # ---------- 注入段必须与工具判据同源 ----------
 
-def test_注入段强度与工具判据逐项一致():
+def test_注入段强度与工具判据逐项一致(real_ledger):
     """注入段是我每轮唯一真看到的授权来源；它若与 check 判定不同，我照它动手就是越权。
 
     这条不变量比任何单点断言都重要：它锁死「两处各写一套判定」的回归。
@@ -124,13 +124,25 @@ def test_注入段强度与工具判据逐项一致():
 
 
 @pytest.fixture
-def real_ledger():
-    """注入段读的是 harness base 的真文件（不是 L.FILE），所以要动真台账——备份后 finally 还原。"""
-    orig = L.FILE.read_text(encoding="utf-8")
-    try:
-        yield L.FILE
-    finally:
-        L.FILE.write_text(orig, encoding="utf-8")
+def real_ledger(tmp_path, monkeypatch):
+    """给注入段一个临时 base，里面放真台账的副本。
+
+    早期版本是「备份真文件 → 改 → finally 还原」：24 路 xdist 一并发，三条用例
+    互相覆盖对方写下的 mandate，读到的就是另一个用例的中间态；中途崩溃还会把主人
+    真实的 long_horizon.json 留成「凭据过期」。真文件在这里只读。
+    """
+    import types
+
+    import harness as H
+
+    base = tmp_path / "base"
+    base.mkdir()
+    copy = base / "long_horizon.json"
+    copy.write_text(L.FILE.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(
+        H, "get_harness", lambda *a, **k: types.SimpleNamespace(base_dir=str(base)))
+    monkeypatch.setattr(L, "FILE", copy)
+    return copy
 
 
 def _first_active():
