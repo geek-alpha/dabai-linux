@@ -2,6 +2,14 @@
 
 import type { AppKernel, MusicSong } from '../types/app-kernel.js';
 
+/** 音源角标：卡片左上角那个小方块，让人一眼看出这首歌从哪家拿的 */
+const MUSIC_SRC_TAG: Record<string, string> = {
+  kuwo: '酷我', netease: '网易', kugou: '酷狗', ximalaya: '听书',
+};
+const MUSIC_SRC_KEY: Record<string, string> = {
+  kuwo: 'KW', netease: 'NTE', kugou: 'KG', ximalaya: 'XM',
+};
+
 export default function init_28_music_ui(App: AppKernel) {
   // 播放队列状态
   let queueSongs: MusicSong[] = [];   // [{source,id,name,artists}]
@@ -37,12 +45,25 @@ export default function init_28_music_ui(App: AppKernel) {
   };
 
   /* ---------- 搜索 ---------- */
+  let musicSrcFilter = '';
+
+  // 源分类 tab 点击
+  document.addEventListener('click', (e) => {
+    const tab = (e.target as HTMLElement).closest('.music-src-tab');
+    if (!tab) return;
+    document.querySelectorAll('.music-src-tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    musicSrcFilter = (tab as HTMLElement).dataset.src || '';
+    if (App._musicSearchDone) App.musicSearch();
+  });
+
   App.musicSearch = async function musicSearch() {
     const kw = App.musicSearchInput!.value.trim();
     if (!kw) { App.showToast('请输入搜索关键词'); return; }
     App.musicSearchResults!.innerHTML = '<div style="text-align:center;color:var(--text-dim);padding:20px">搜索中…</div>';
     try {
-      const res = await fetch(`/api/music/search?kw=${encodeURIComponent(kw)}&limit=12`);
+      const srcParam = musicSrcFilter ? `&source=${encodeURIComponent(musicSrcFilter)}` : '';
+      const res = await fetch(`/api/music/search?kw=${encodeURIComponent(kw)}&limit=12${srcParam}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       App._musicSearchDone = true;
@@ -60,27 +81,43 @@ export default function init_28_music_ui(App: AppKernel) {
       App.musicSearchResults!.innerHTML = '<div style="text-align:center;color:var(--text-dim);padding:20px">没搜到相关歌曲，换个关键词试试</div>';
       return;
     }
+    // 按源分组
+    const groups: Record<string, MusicSong[]> = {};
+    const order = ['kuwo', 'netease', 'kugou', 'ximalaya'];
     for (const s of songs) {
-      const card = document.createElement('div');
-      card.className = 'model-card music-song-card';
-      card.innerHTML = `
-        <div class="model-preview music-preview">${s.source === 'kuwo' ? 'KW' : 'NTE'}</div>
-        <div class="model-info">
-          <div class="model-name">${App.escapeHtml(s.name || '未知')}</div>
-          <div class="model-meta">${App.escapeHtml(s.artists || '未知歌手')} · ${App.escapeHtml(s.album || '')}${s.vip ? ' · VIP' : ''}</div>
-        </div>
-        <div class="model-actions music-actions">
-          <button class="music-act-btn" data-act="play" title="播放">▶</button>
-          <button class="music-act-btn" data-act="add" title="加入歌单">＋</button>
-        </div>
-      `;
-      card.querySelector('[data-act="play"]')!.addEventListener('click', () => {
-        App.playMusicSong(s);
-      });
-      card.querySelector('[data-act="add"]')!.addEventListener('click', () => {
-        App.addSongToPlaylistUI(s);
-      });
-      App.musicSearchResults!.appendChild(card);
+      const key = s.source || 'netease';
+      (groups[key] ||= []).push(s);
+    }
+    for (const src of order) {
+      const list = groups[src];
+      if (!list?.length) continue;
+      // 分组标题
+      const header = document.createElement('div');
+      header.className = `music-group-header music-group-${src}`;
+      header.innerHTML = `<span class="music-group-dot"></span>${MUSIC_SRC_TAG[src] || src}<span class="music-group-count">${list.length}首</span>`;
+      App.musicSearchResults!.appendChild(header);
+      for (const s of list) {
+        const card = document.createElement('div');
+        card.className = 'model-card music-song-card';
+        card.innerHTML = `
+          <div class="model-preview music-preview src-${src}">${MUSIC_SRC_KEY[s.source] || 'NTE'}</div>
+          <div class="model-info">
+            <div class="model-name">${App.escapeHtml(s.name || '未知')}</div>
+            <div class="model-meta">${App.escapeHtml(s.artists || '未知歌手')}${s.album ? ' · ' + App.escapeHtml(s.album) : ''}${s.vip ? ' · VIP' : ''}</div>
+          </div>
+          <div class="model-actions music-actions">
+            <button class="music-act-btn" data-act="play" title="播放">▶</button>
+            <button class="music-act-btn" data-act="add" title="加入歌单">＋</button>
+          </div>
+        `;
+        card.querySelector('[data-act="play"]')!.addEventListener('click', () => {
+          App.playMusicSong(s);
+        });
+        card.querySelector('[data-act="add"]')!.addEventListener('click', () => {
+          App.addSongToPlaylistUI(s);
+        });
+        App.musicSearchResults!.appendChild(card);
+      }
     }
   };
 
@@ -89,15 +126,15 @@ export default function init_28_music_ui(App: AppKernel) {
     queueActive = false;
     App.showModelLoading(`解析播放链接…`);
     try {
-      const res = await fetch(`/api/music/resolve?source=${encodeURIComponent(song.source)}&song_id=${encodeURIComponent(song.id)}`);
+      const res = await fetch(`/api/music/resolve?source=${encodeURIComponent(song.source)}&song_id=${encodeURIComponent(song.id)}&title=${encodeURIComponent(song.name || '')}&artist=${encodeURIComponent(song.artists || '')}`);
       const data = await res.json();
       if (!res.ok || !data.ok) {
         App.showToast(data.error || '这首歌暂时放不了（可能 VIP/版权受限）');
         return;
       }
       // 音量沿用用户上次在音乐界面调好的值（独立持久化，不重置）
-      App.playMusicTrack(data.url, `${song.name} - ${song.artists}`);
-      App.showToast('正在播放: ' + song.name);
+      App.playMusicTrack(data.url, `${data.title || song.name} - ${data.artist || song.artists}`);
+      App.showToast((data.switched ? '换到可播版本: ' : '正在播放: ') + (data.title || song.name));
     } catch (e) {
       const err = e as Error;
       App.showToast('播放失败: ' + (err.message || e));
@@ -379,7 +416,7 @@ export default function init_28_music_ui(App: AppKernel) {
       return;
     }
     const song = queueSongs[queueIndex];
-    fetch(`/api/music/resolve?source=${encodeURIComponent(song.source)}&song_id=${encodeURIComponent(song.id)}`)
+    fetch(`/api/music/resolve?source=${encodeURIComponent(song.source)}&song_id=${encodeURIComponent(song.id)}&title=${encodeURIComponent(song.name || '')}&artist=${encodeURIComponent(song.artists || '')}`)
       .then(r => r.json())
       .then(data => {
         if (!data.ok) {
@@ -389,7 +426,7 @@ export default function init_28_music_ui(App: AppKernel) {
           return;
         }
         // 音量沿用用户上次调好的值（独立持久化，不重置）
-        App.playMusicTrack(data.url, `${song.name} - ${song.artists}`);
+        App.playMusicTrack(data.url, `${data.title || song.name} - ${data.artist || song.artists}`);
       })
       .catch(err => {
         console.warn('[Music] 解析失败:', err);

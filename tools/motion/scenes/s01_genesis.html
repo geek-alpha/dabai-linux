@@ -1,0 +1,172 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":5,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<script src="../lib/glsl.js"></script>
+<script src="../lib/engine.js"></script>
+<script>
+// 镜头 01 / GENESIS —— 虚空中一枚正在苏醒的熔核。
+// V4 做减法：星云薄纱和宽域散射全部撤掉，背景回到真正的纯黑。
+// 大片的黑托住一小片亮，这才是电影，V3 那种满屏棕雾是"雾霾感"。
+window.SCENE = {
+  frag: `
+float easeInOut(float x){ return x*x*(3.0-2.0*x); }
+
+float coreSDF(vec3 p, float t){
+  vec3 q = p * vec3(1.0, 1.07, 0.96);
+  float d = length(q) - 0.66;
+  // 低频置换加大、降频：轮廓要有“被撞击过的岩体”的不规则感，
+  // 幅度太小会退化成一颗规整的球
+  d += 0.086 * snoise3(p * 2.6 + vec3(0.0, t * 0.24, t * 0.10));
+  d += 0.024 * snoise3(p * 8.6 - vec3(t * 0.46, 0.0, 0.0));
+  return d;
+}
+
+float map(vec3 p, float t){ return coreSDF(p, t); }
+
+// 裂缝稀疏度是这一镜最关键的手艺：11 次幂满地是缝（像生物血管），
+// 18~26 次幂才收得住，剩下的面积才有资格是黑的
+float crackMask(vec3 p, float t){
+  float n1 = fbm3(p * 6.4 + vec3(0.0, t * 0.14, 0.0), 4);
+  float n2 = fbm3(p * 14.5 - vec3(t * 0.08, 0.0, 0.0), 3);
+  float r1 = pow(clamp(1.0 - abs(n1 * 2.0 - 1.0), 0.0, 1.0), 22.0);
+  float r2 = pow(clamp(1.0 - abs(n2 * 2.0 - 1.0), 0.0, 1.0), 32.0);
+  return clamp(r1 * 1.15 + r2 * 0.60, 0.0, 1.0);
+}
+
+// 岩壳完整区：低频噪声决定哪一大块根本没裂。
+// 阈值必须偏高（n 的均值在 0.5 附近）——阈值给 0.36~0.64 时平均半个球面都在发光
+float intactShell(vec3 p){
+  float n = fbm3(p * 1.30 + vec3(11.3, 7.1, 3.7), 3);
+  return smoothstep(0.50, 0.76, n);
+}
+
+// 薄吸积盘：窄环 + 压扁 + 域扭曲丝缕。盘要薄才显得遥远且巨大
+float density(vec3 p, float t){
+  float r = length(p.xz);
+  float ring = exp(-pow((r - 1.22) * 3.6, 2.0)) * 1.00
+             + exp(-pow((r - 1.85) * 3.0, 2.0)) * 0.50
+             + exp(-pow((r - 2.70) * 2.4, 2.0)) * 0.22;
+  ring *= exp(-pow(p.y * 3.4, 2.0));
+  float n = warpedFbm(p * 1.60 + vec3(0.0, t * 0.055, 0.0), 4, 1.55);
+  return ring * pow(clamp(n, 0.0, 1.0), 2.4) * 4.2;
+}
+
+vec3 coreNormal(vec3 p, float t){
+  vec2 e = vec2(0.0012, 0.0);
+  return normalize(vec3(
+    map(p + e.xyy, t) - map(p - e.xyy, t),
+    map(p + e.yxy, t) - map(p - e.yxy, t),
+    map(p + e.yyx, t) - map(p - e.yyx, t)));
+}
+
+vec3 shadeCore(vec3 p, vec3 n, vec3 rd, float t){
+  // 细节法线：高频噪声给岩面加微观起伏。没有它，边缘光扫过时表面是光滑的，
+  // 一眼就是“数学物体”；加了之后凸处发亮、凹处吃光，岩石感才出来
+  vec3 dn = vec3(snoise3(p * 21.0), snoise3(p * 21.0 + 17.3), snoise3(p * 21.0 + 41.7));
+  n = normalize(n + dn * 0.14);
+
+  // 冷却玄武岩：必须压到接近纯黑。0.008 这种“看着很小”的值过 sRGB 后
+  // 是 0.108 的中灰，等于给球划了一圈灰边
+  vec3 rock = vec3(0.0015, 0.0010, 0.0009);
+  vec3 lava = kelvin(1660.0) * 3.0;
+
+  float crack = crackMask(p, t);
+  float intact = intactShell(p);
+
+  // 三重相乘：白噪声决定“有没有缝”× 低频噪声决定“这块岩壳裂没裂”
+  float emit = crack * intact;
+
+  vec3 col = rock;
+  col += lava * emit;
+  col += kelvin(1350.0) * 0.09 * intact * crack;
+
+  // 轮廓光压到很低：强了就是一层塑料泡泡壳，把岩石感全毁了
+  float rim = pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.5);
+  col += kelvin(7400.0) * rim * 0.06;
+
+  // 主光只交代体积，不负责好看。它一亮，岩壳就变灰泥
+  vec3 L = normalize(vec3(-0.5, 0.82, 0.42));
+  col += kelvin(3300.0) * 0.020 * max(dot(n, L), 0.0) * (0.1 + 0.9 * crack);
+  return col;
+}
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.05);
+
+  float prog = clamp(uTime / 5.0, 0.0, 1.0);
+  float e = easeInOut(prog);
+
+  float roll = 0.020 * (e - 0.5) + 0.009 * sin(uTime * 0.42);
+  uv = rot2(roll) * uv;
+
+  vec3 ta = vec3(0.0, 0.01, 0.0);
+  vec3 ro = vec3(0.0, 0.15, mix(5.20, 3.90, e));
+  ro.x += 0.050 * snoise3(vec3(0.0, 0.0, uTime * 0.60));
+  ro.y += 0.034 * snoise3(vec3(3.1, 1.0, uTime * 0.47));
+
+  vec3 rd = rayDir(uv, ro, ta, 1.55);
+
+  float jitter = (hash12(fc + fract(uTime) * 91.7) - 0.5) * 0.06;
+
+  float td = max(jitter, 0.02);
+  float hit = -1.0;
+  float glow = 0.0;
+
+  for (int i = 0; i < 120; i++){
+    vec3 p = ro + rd * td;
+    float d = map(p, uTime);
+    if (d < 0.0008 * td){ hit = td; break; }
+    float den = density(p, uTime);
+    glow += den * (1.0 / (1.0 + 0.62 * td * td)) * 0.026;
+    td += max(d * 0.82, 0.006);
+    if (td > 12.0) break;
+  }
+
+  vec3 col = vec3(0.0);
+  if (hit > 0.0){
+    vec3 p = ro + rd * hit;
+    col = shadeCore(p, coreNormal(p, uTime), rd, uTime);
+  }
+
+  col += kelvin(2150.0) * glow * 1.15;
+
+  // 背景就是黑。只留恒星——格点锁定，单帧不随机，才不会逐帧闪成雪花
+  vec2 sq = floor(fc * 0.55);
+  float star = step(0.99968, hash12(sq + 7.31));
+  col += vec3(0.55, 0.68, 1.0) * star * mix(0.2, 1.0, hash12(sq));
+
+  col *= smoothstep(0.0, 0.7, uTime);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.40,
+    bloom: 0.40,
+    ca: 0.0085,
+    vignette: 1.12,
+    grain: 0.014,
+    halation: 0.28,
+    fade: 1.0,
+    threshold: 1.00,
+    knee: 0.28,
+    tint: [1.0, 0.992, 0.978]
+  }
+};
+
+Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

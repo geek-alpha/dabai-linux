@@ -800,7 +800,7 @@ export default (function init(App: AppKernel) {
         App.toolChainStart(e.tool_name, e.arguments, e.tool_desc);
         App._toolRunningSince = Date.now();
       } else if (e.type === 'tool_call_result' && App.toolChainResult) {
-        App.toolChainResult(e.tool_name, e.result, e.success);
+        App.toolChainResult(e.tool_name, e.result, e.success, e.result_id, e.result_chars);
         App._toolRunningSince = 0;
       } else if (e.type === 'tool_call_progress' && App.toolChainProgress) {
         App.toolChainProgress(e.tool_name, e.elapsed, e.message);
@@ -1319,6 +1319,8 @@ export default (function init(App: AppKernel) {
     panel.classList.remove('chat-ghost');
     // 全屏 = 屏幕上只剩对话：非聊天框的一切渲染全部停掉（00_quiet 总闸）
     if (App.setQuiet) App.setQuiet(App.chatFullscreen);
+    // 记住这一种视图，下次启动照着恢复（boot 里读 dabai.chatView）
+    try { localStorage.setItem('dabai.chatView', App.chatFullscreen ? 'fs' : 'plain'); } catch (_) {}
     syncFsBtns();
     setTimeout(() => App.scrollToBottom(true), 320);
   };
@@ -1331,6 +1333,7 @@ export default (function init(App: AppKernel) {
     panel.classList.toggle('chat-ghost', App.chatGhost);
     // 与不透明全屏的唯一分岔：渲染不停 —— 背景里得有东西，透明才有意义
     if (App.setQuiet) App.setQuiet(false);
+    try { localStorage.setItem('dabai.chatView', App.chatGhost ? 'ghost' : 'plain'); } catch (_) {}
     syncFsBtns();
     setTimeout(() => App.scrollToBottom(true), 320);
   };

@@ -15,8 +15,17 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
+
+import pytest
+
+# 自脱离整套建立在 systemd-run / systemd cgroup / pwd / grp 之上，Windows 没有这些；
+# update.py 里 IS_WINDOWS 分支明确不脱离（停机按端口找进程树，不会杀掉自己），断言无处落。
+pytestmark = pytest.mark.skipif(
+    os.name == "nt",
+    reason="systemd-run / cgroup / pwd / grp 仅 Linux 有；Windows 走计划任务，不需脱离")
 
 REPO = Path(__file__).resolve().parent.parent
 REL = REPO / "deploy" / "release"

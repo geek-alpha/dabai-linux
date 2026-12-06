@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":2,"fps":24,"size":"1440x1080"}'>
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="../../lib/film.js"></script>
+<script src="../../lib/figure.js"></script>
+<script>
+const cv = document.getElementById('c');
+const c = FILM.setup(cv, 24);
+const W = FILM.W, H = FILM.H, P = FILM.PAL;
+
+// 姿势图鉴：离屏比对形体，比在成片里猜错误快得多
+function scene(ctx, t) {
+  ctx.fillStyle = P.paper;
+  ctx.fillRect(0, 0, W, H);
+
+  const GY = 1010;
+  ctx.strokeStyle = P.dark;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, GY);
+  ctx.lineTo(W, GY);
+  ctx.stroke();
+
+  const poses = [
+    Object.assign(FIG.idle(t, 0), { x: 120, y: GY, s: 1.45 }),
+    Object.assign(FIG.walk(t, 1.6), { x: 360, y: GY, s: 1.45 }),
+    Object.assign(FIG.tighten(t, 2.2), { x: 600, y: GY, s: 1.45 }),
+    Object.assign(FIG.spasm(t, 1), { x: 840, y: GY, s: 1.45 }),
+    Object.assign(FIG.strapped(t), { x: 1080, y: GY, s: 1.45 }),
+    Object.assign(FIG.idle(t, 1), { x: 1320, y: GY, s: 1.45, cane: true, mouth: 'grin' }),
+  ];
+  for (const p of poses) FIG.draw(ctx, p);
+}
+
+window.__seek = (ms) => {
+  const t = ms / 1000;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, W, H);
+  scene(c, t);
+  FILM.finish(t);
+};
+window.__seek(0);
+</script>
+</body>
+</html>

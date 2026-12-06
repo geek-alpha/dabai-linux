@@ -73,10 +73,16 @@ def replay(rounds: dict) -> dict:
             stat["rounds"] += 1
             if len(pending) == 1:
                 stat["single_rounds"] += 1
-            streak, names, armed = A._single_ro_note(streak, names, pending)
-            if len(pending) == 1 and A._is_readonly_tool(pending[0]):
+            pending_names = [p[0] if isinstance(p, tuple) else p for p in pending]
+            pending_args = [(p[1] if len(p) > 1 else None)
+                            for p in pending if isinstance(p, tuple)]
+            streak, names, armed = A._single_ro_note(
+                streak, names, pending_names,
+                pending_args if len(pending_args) == len(pending_names) else None)
+            if (len(pending_names) == 1 and A._is_readonly_tool(
+                    pending_names[0], pending_args[0] if pending_args else None)):
                 stat["single_ro_rounds"] += 1
-                stat["tools"][pending[0]] += 1
+                stat["tools"][pending_names[0]] += 1
             if armed:
                 hints += 1
                 stat["hint_streaks"].append(streak)
@@ -87,16 +93,21 @@ def replay(rounds: dict) -> dict:
     return stat
 
 
-def load_full_rounds(db_path: Path) -> dict:
+def load_full_rounds(db_path: Path, days: int = 0) -> dict:
     """{sid: [ [(工具名, 参数dict), ...], ... ]}，按时间升序。
 
     与 load_rounds 的区别：保留参数——判断 shell_run 是不是只读命令必须看命令原文。
     """
     con = sqlite3.connect(str(db_path))
     out: dict = {}
-    for sid, raw in con.execute(
-            "select session_id, tool_calls from messages "
-            "where tool_calls is not null and tool_calls != '' order by created_at asc"):
+    sql = ("select session_id, tool_calls from messages "
+           "where tool_calls is not null and tool_calls != ''")
+    params = ()
+    if days > 0:
+        sql += " and created_at >= ?"
+        params = (time.time() - days * 86400,)
+    sql += " order by created_at asc"
+    for sid, raw in con.execute(sql, params):
         try:
             calls = json.loads(raw)
         except Exception:
@@ -172,7 +183,7 @@ def main() -> int:
     if not DB.exists():
         print(f"[!] 找不到 {DB}")
         return 2
-    rounds = load_rounds(DB, args.days)
+    rounds = load_full_rounds(DB, args.days)
     if not rounds:
         print("[!] 没有可回放的轮次")
         return 2
@@ -198,16 +209,18 @@ def main() -> int:
     print("触发最多的 session")
     for sid, total, hints in st["per_session"][:5]:
         print(f"  {sid}  轮数 {total:4d}  提示 {hints}")
-    full = load_full_rounds(DB)
+    full = rounds
     single_names = Counter()
     for _sid, seq in full.items():
         for pending in seq:
             if len(pending) == 1:
                 single_names[pending[0][0]] += 1
     print()
-    print("单发轮的工具分布（只读名单之外的才是机制盲区）")
+    print("单发轮的工具分布（RO=固定只读，ARG=按命令参数判只读）")
     for nm, cnt in single_names.most_common(10):
-        mark = "RO" if A._is_readonly_tool(nm) else "  "
+        mark = ("RO" if A._is_readonly_tool(nm)
+                else "ARG" if nm in {"shell_run", "run_shell", "shell", "bash", "sh"}
+                else "  ")
         print(f"  [{mark}] {nm:22s} {cnt}")
 
     segs = shell_merge_segments(full)
@@ -220,8 +233,8 @@ def main() -> int:
         print(f"    · {len(s)} 轮：{s[0][:46]}")
 
     print()
-    print("结论口径：提示次数少 = 不吵；但只读单发只占单发轮的一小部分，"
-          "真正的盲区在 shell_run。")
+    print("结论口径：提示次数少 = 不吵；shell_run 已按命令参数纳入只读判定，"
+          "剩余单发主要来自写操作或必须依赖前一步结果的调用。")
     return 0
 
 

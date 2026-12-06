@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":14,"fps":24,"size":"1440x1080"}'>
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="../../lib/film.js"></script>
+<script src="../../lib/figure.js"></script>
+<script>
+const cv = document.getElementById('c');
+const c = FILM.setup(cv, 24);
+const W = FILM.W, H = FILM.H;
+const P = FILM.PAL;
+
+const GY = 1006;
+const HUB = { x: 720, y: 402, r: 298 };   // 转盘圆心：最下沿正好对上人脸
+const MAN = 720;                           // 被绑的人
+const BOSS = 1214;
+
+// 转盘转角：时间到角度的解析映射，故障段用二次项加速
+function spin(t) {
+  if (t < 8) return t * 0.85;
+  const d = t - 8;
+  return 6.8 + d * 0.85 + d * d * 1.65;
+}
+
+// ---------- 器具 ----------
+
+function bread(ctx) {
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 54, 34, -0.2, 0, 6.2832);
+  ctx.fillStyle = P.paper;
+  ctx.fill();
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = P.ink;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(-30, -12); ctx.lineTo(6, -18);
+  ctx.moveTo(-22, 4); ctx.lineTo(14, -2);
+  ctx.lineWidth = 4;
+  ctx.stroke();
+}
+
+function corn(ctx, t) {
+  ctx.save();
+  ctx.rotate(t * 9);
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 62, 20, 0, 0, 6.2832);
+  ctx.fillStyle = P.paper;
+  ctx.fill();
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = P.ink;
+  ctx.stroke();
+  ctx.fillStyle = P.ink;
+  for (let i = -2; i <= 2; i++) {
+    for (let j = -1; j <= 1; j++) {
+      ctx.beginPath();
+      ctx.arc(i * 20, j * 11, 4.2, 0, 6.2832);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function soup(ctx) {
+  // 倒扣的桶，汤正在往下淌
+  ctx.beginPath();
+  ctx.moveTo(-44, -30);
+  ctx.lineTo(44, -30);
+  ctx.lineTo(30, 24);
+  ctx.lineTo(-30, 24);
+  ctx.closePath();
+  ctx.fillStyle = P.dark;
+  ctx.fill();
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = P.ink;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(-26, 30);
+  ctx.quadraticCurveTo(0, 78, 26, 30);
+  ctx.fillStyle = P.paper;
+  ctx.fill();
+  ctx.stroke();
+}
+
+function sponge(ctx) {
+  ctx.fillStyle = P.paper;
+  ctx.fillRect(-48, -30, 96, 60);
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = P.ink;
+  ctx.strokeRect(-48, -30, 96, 60);
+  ctx.fillStyle = P.ink;
+  for (const [x, y] of [[-24, -12], [6, 6], [24, -16], [-8, 16], [30, 14]]) {
+    ctx.beginPath();
+    ctx.arc(x, y, 5, 0, 6.2832);
+    ctx.fill();
+  }
+}
+
+function turntable(ctx, t) {
+  const a0 = spin(t);
+  const cx = HUB.x, cy = HUB.y, r = HUB.r;
+
+  // 四根辐条
+  ctx.strokeStyle = P.ink;
+  ctx.lineWidth = 26;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 4; i++) {
+    const a = a0 + i * 1.5708 + 1.5708;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+    ctx.stroke();
+  }
+
+  // 轮毂
+  ctx.beginPath();
+  ctx.arc(cx, cy, 78, 0, 6.2832);
+  ctx.fillStyle = P.dark;
+  ctx.fill();
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = P.ink;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy, 26, 0, 6.2832);
+  ctx.fillStyle = P.ink;
+  ctx.fill();
+
+  for (let i = 0; i < 4; i++) {
+    const a = a0 + i * 1.5708 + 1.5708;
+    ctx.save();
+    ctx.translate(cx + Math.cos(a) * (r - 6), cy + Math.sin(a) * (r - 6));
+    ctx.rotate(a - 1.5708);
+    if (i === 0) bread(ctx);
+    else if (i === 1) corn(ctx, t);
+    else if (i === 2) soup(ctx);
+    else sponge(ctx);
+    ctx.restore();
+  }
+}
+
+// ---------- 被绑的人 ----------
+
+function victim(ctx, t) {
+  const pose = FIG.strapped(t);
+  pose.x = MAN;
+  pose.y = GY - 152;              // 坐在椅子上，脚不落地
+  pose.s = 1.26;
+  // 被转盘吓到了：眼睛越瞪越大，嘴越张越开
+  pose.eye = 2;
+  pose.mouth = 'open';
+  pose.brow = 0.55;
+  pose.headTilt = 0.05 * Math.sin(t * 3.1);
+  FIG.draw(ctx, pose);
+
+  // 椅子：只留靠背和座面。四条腿画全就成了笼子，人被关在里面而不是绑在椅子上
+  ctx.fillStyle = P.ink;
+  ctx.fillRect(MAN - 78, GY - 190, 156, 26);
+  ctx.fillRect(MAN - 78, GY - 380, 30, 200);
+  ctx.fillRect(MAN + 48, GY - 380, 30, 200);
+  ctx.fillRect(MAN - 78, GY - 380, 156, 24);
+  // 绑带
+  ctx.fillStyle = P.mid;
+  ctx.fillRect(MAN - 86, GY - 302, 172, 20);
+  ctx.fillRect(MAN - 86, GY - 242, 172, 20);
+}
+
+// ---------- 老板 ----------
+
+function boss(ctx, t) {
+  const pose = FIG.idle(t * 0.6, 2);
+  pose.x = BOSS;
+  pose.y = GY - 4;
+  pose.s = 1.52;
+  pose.hat = true;
+  pose.mouth = 'grin';
+  pose.brow = -0.4;
+  pose.eye = 0.65;
+  // 鼓掌：两手必须在胸前碰到一起，撇到腰两侧会变成“举着两只手”
+  const clap = Math.abs(Math.sin(t * 4.4));
+  pose.armL = [-0.52, 1.06 - clap * 0.14];
+  pose.armR = [0.52, -1.06 + clap * 0.14];
+
+  // 肚子先画：画在人身上会把手和胸全盖掉，人变成一个球
+  ctx.beginPath();
+  ctx.ellipse(BOSS, GY - 268, 74, 62, 0, 0, 6.2832);
+  ctx.fillStyle = P.ink;
+  ctx.fill();
+
+  FIG.draw(ctx, pose);
+}
+
+// ---------- 车间 ----------
+
+function bg(ctx, t) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#c9c3b4');
+  g.addColorStop(0.62, P.paper);
+  g.addColorStop(1, '#bcb6a7');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = P.dark;
+  ctx.fillRect(0, GY, W, H - GY);
+
+  // 墙上的管线，把画面切成整齐的格子——制度化的空间。
+  // 只走上半墙，不能再从前胸穿过：横杆压在人身上，人就变成架子上的陈列品
+  ctx.fillStyle = P.dark;
+  ctx.fillRect(0, 96, W, 26);
+  ctx.fillRect(92, 96, 26, 240);
+  ctx.fillRect(1330, 96, 26, 300);
+
+  // 机器底座
+  ctx.fillStyle = P.ink;
+  ctx.fillRect(0, 772, 396, 34);
+  ctx.fillRect(1044, 772, 396, 34);
+
+  // 左侧控制台：把空白填实，也把“这一切是被人操控的”写进画里
+  ctx.fillStyle = P.dark;
+  ctx.fillRect(56, 566, 300, 206);
+  ctx.fillStyle = P.ink;
+  ctx.fillRect(56, 566, 300, 26);
+  for (let i = 0; i < 3; i++) {
+    const gy = 636 + i * 48;
+    ctx.fillStyle = P.ink;
+    ctx.fillRect(92, gy, 44, 22);
+    ctx.fillStyle = P.paper;
+    ctx.fillRect(152, gy, 168, 10);
+  }
+}
+
+// ---------- 时间轴 ----------
+
+function titleCard(ctx, t) {
+  ctx.fillStyle = '#07070a';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.globalAlpha = FILM.smooth(t / 0.26);
+  ctx.strokeStyle = 'rgba(226,220,204,0.48)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.ellipse(W / 2, H / 2, 520, 150, 0, 0, 6.2832);
+  ctx.stroke();
+  ctx.font = '40px "SimSun",serif';
+  ctx.fillStyle = 'rgba(230,224,210,0.95)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('省下午餐时间，就是赚钱。', W / 2, H / 2);
+  ctx.restore();
+}
+
+function scene(ctx, t) {
+  if (t < 1.2) { titleCard(ctx, t); return; }
+  const lt = t - 1.2;
+
+  bg(ctx, lt);
+  boss(ctx, lt);
+  victim(ctx, lt);
+  turntable(ctx, lt);
+
+  // 故障后冒烟：从轮毂往上翻的黑烟
+  if (lt > 9) {
+    const n = Math.min(9, (lt - 9) * 3);
+    for (let i = 0; i < 9; i++) {
+      if (i > n) break;
+      const ph = (lt * 0.55 + i * 0.16) % 1;
+      ctx.beginPath();
+      ctx.arc(HUB.x + Math.sin(ph * 6 + i) * 46 + ph * 90,
+        HUB.y - 40 - ph * 240, 26 + ph * 74, 0, 6.2832);
+      ctx.fillStyle = 'rgba(46,46,44,' + (0.46 * (1 - ph)).toFixed(3) + ')';
+      ctx.fill();
+    }
+  }
+}
+
+window.__seek = (ms) => {
+  const t = ms / 1000;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, W, H);
+  scene(c, t);
+  FILM.finish(t, { grain: 0.16 + Math.min(0.14, Math.max(0, (t - 9) * 0.03)) });
+};
+window.__seek(0);
+</script>
+</body>
+</html>

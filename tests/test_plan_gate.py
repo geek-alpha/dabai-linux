@@ -69,6 +69,15 @@ def test_gate_skips_small_task(monkeypatch):
     assert s._plan_gate_reason("code_edit", {"path": "style.css"}) == ""
 
 
+def test_open_ended_feedback_gets_intent_gate_even_when_short(monkeypatch):
+    """“感觉不太好/提升一下”不算长文本，但仍需要先对齐真实结果。"""
+    monkeypatch.setattr(ag, "_plan_gate_on", lambda: True)
+    monkeypatch.setattr(task_context, "current_task", lambda: None)
+    s = _Stub("这效果不太行，帮我提升一下")
+    msg = s._plan_gate_reason("code_edit", {"path": "display.py"})
+    assert "未执行" in msg and "intent" in msg and "constraints" in msg
+
+
 def test_build_task_classifier():
     """「从零做项目」要引到规格化构建；模块内功能不该被当成项目级。"""
     assert is_build_task("从零做一个带登录和报表的后台管理系统") is True

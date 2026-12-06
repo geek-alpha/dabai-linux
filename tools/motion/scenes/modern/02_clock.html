@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":11,"fps":24,"size":"1440x1080"}'>
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="../../lib/film.js"></script>
+<script src="../../lib/figure.js"></script>
+<script>
+const cv = document.getElementById('c');
+const c = FILM.setup(cv, 24);
+const W = FILM.W, H = FILM.H;
+const P = FILM.PAL;
+
+const GY = 986;
+const CX = 720, CY = 268, R = 250;
+
+// ---------- 时钟 ----------
+
+function teeth(ctx, cx, cy, r, n, rot) {
+  ctx.fillStyle = '#232321';
+  for (let i = 0; i < n; i++) {
+    const a = rot + i / n * 6.2832;
+    const w = 0.055;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a - w) * r, cy + Math.sin(a - w) * r);
+    ctx.lineTo(cx + Math.cos(a - w * 0.42) * (r + 34), cy + Math.sin(a - w * 0.42) * (r + 34));
+    ctx.lineTo(cx + Math.cos(a + w * 0.42) * (r + 34), cy + Math.sin(a + w * 0.42) * (r + 34));
+    ctx.lineTo(cx + Math.cos(a + w) * r, cy + Math.sin(a + w) * r);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function hand(ctx, cx, cy, ang, len, w, col) {
+  const a = ang - 1.5708;
+  ctx.beginPath();
+  ctx.moveTo(cx - Math.cos(a) * len * 0.10, cy - Math.sin(a) * len * 0.10);
+  ctx.lineTo(cx + Math.cos(a) * len, cy + Math.sin(a) * len);
+  ctx.lineWidth = w;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = col;
+  ctx.stroke();
+}
+
+function clockFace(ctx, t) {
+  teeth(ctx, CX, CY, R + 6, 26, t * 0.18);
+  teeth(ctx, CX, CY, R + 6, 26, -t * 0.11 + 0.12);
+
+  ctx.beginPath();
+  ctx.arc(CX, CY, R, 0, 6.2832);
+  ctx.fillStyle = P.paper;
+  ctx.fill();
+  ctx.lineWidth = 13;
+  ctx.strokeStyle = P.ink;
+  ctx.stroke();
+
+  // 刻度：60 格。秒针每跳一格，整个工厂就动一下
+  for (let i = 0; i < 60; i++) {
+    const a = i / 60 * 6.2832 - 1.5708;
+    const big = i % 5 === 0;
+    const r0 = R * (big ? 0.76 : 0.855);
+    const r1 = R * 0.925;
+    ctx.beginPath();
+    ctx.moveTo(CX + Math.cos(a) * r0, CY + Math.sin(a) * r0);
+    ctx.lineTo(CX + Math.cos(a) * r1, CY + Math.sin(a) * r1);
+    ctx.lineWidth = big ? 9 : 3.5;
+    ctx.strokeStyle = big ? P.ink : P.dark;
+    ctx.stroke();
+  }
+
+  // 三根针：秒针每秒一圈，分针两秒一圈——时间被压扁了
+  hand(ctx, CX, CY, t * 6.2832, R * 0.74, 7, P.ink);
+  hand(ctx, CX, CY, t * 3.1416 + 0.6, R * 0.56, 15, P.ink);
+  hand(ctx, CX, CY, t * 0.32 + 2.1, R * 0.38, 21, P.ink);
+
+  ctx.beginPath();
+  ctx.arc(CX, CY, 20, 0, 6.2832);
+  ctx.fillStyle = P.ink;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(CX, CY, 8, 0, 6.2832);
+  ctx.fillStyle = P.paper;
+  ctx.fill();
+}
+
+// ---------- 打卡的工人 ----------
+
+// 盖章循环：快速上举、急速下砸、停顿。只有"停"那一下才像打卡，不是来回摆手
+function stampArm(t, phase) {
+  const cyc = (t * 1.55 + phase) % 1;
+  let k;
+  if (cyc < 0.30) k = 1 - FILM.smooth(cyc / 0.30);          // 砸下
+  else if (cyc < 0.62) k = 0;                                // 按住
+  else k = FILM.smooth((cyc - 0.62) / 0.38);                 // 抬起
+  const up = [2.42, 0.30], dn = [-0.34, -0.16];
+  return [dn[0] + (up[0] - dn[0]) * k, dn[1] + (up[1] - dn[1]) * k];
+}
+
+function worker(ctx, t, x, phase, stuck) {
+  const pose = FIG.idle(t * 0.5, phase);
+  pose.x = x;
+  pose.y = GY;
+  pose.s = 1.30;
+  pose.lean = 0.06;
+  pose.headTilt = 0.12;
+  pose.brow = -0.16;
+  pose.eye = 0.75;
+  pose.armL = [-0.44, -0.16];
+  const a = stampArm(t, phase);
+  // 卡住的那台机器：手臂还在砸，机器不动，人越来越急
+  pose.armR = stuck ? [a[0] + Math.sin(t * 9.1) * 0.10, a[1]] : a;
+  FIG.draw(ctx, pose);
+}
+
+// 打卡机取消了：柱子和人都是纯黑，柱子会把人整根吞掉。
+// 人被上方时钟直接指挥着举手——不要具象的机器，象征更有力。
+
+// ---------- 时间轴 ----------
+
+function titleCard(ctx, t) {
+  ctx.fillStyle = '#07070a';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.globalAlpha = FILM.smooth(t / 0.26);
+  ctx.strokeStyle = 'rgba(226,220,204,0.48)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.ellipse(W / 2, H / 2, 340, 150, 0, 0, 6.2832);
+  ctx.stroke();
+  ctx.font = '42px "SimSun",serif';
+  ctx.fillStyle = 'rgba(230,224,210,0.95)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('七点整。', W / 2, H / 2);
+  ctx.restore();
+}
+
+function scene(ctx, t) {
+  if (t < 1.25) { titleCard(ctx, t); return; }
+  const lt = t - 1.25;
+
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#d2ccbd');
+  g.addColorStop(0.7, P.paper);
+  g.addColorStop(1, '#c6c0b1');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  clockFace(ctx, lt);
+
+  const xs = [280, 720, 1160];
+  for (let i = 0; i < 3; i++) worker(ctx, lt, xs[i], i * 0.33, i === 1);
+
+  ctx.fillStyle = P.dark;
+  ctx.fillRect(0, GY, W, H - GY);
+}
+
+window.__seek = (ms) => {
+  const t = ms / 1000;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, W, H);
+  scene(c, t);
+  FILM.finish(t);
+};
+window.__seek(0);
+</script>
+</body>
+</html>

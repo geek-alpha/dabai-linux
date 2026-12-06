@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":11,"fps":24,"size":"1440x1080"}'>
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="../../lib/film.js"></script>
+<script src="../../lib/figure.js"></script>
+<script>
+const cv = document.getElementById('c');
+const c = FILM.setup(cv, 24);
+const W = FILM.W, H = FILM.H;
+const P = FILM.PAL;
+
+// 中心距必须等于两个齿顶圆相切：齿顶半径 = r*1.15
+// 距离给短了，两片齿轮会整个叠在一起，读起来就不像咬合了
+const G1 = { x: 400, y: 572, r: 280, n: 22 };
+const G2 = { x: 1044, y: 572, r: 280, n: 22 };
+const RATE = 0.78;
+
+function gearShape(ctx, g, rot, col) {
+  ctx.save();
+  ctx.translate(g.x, g.y);
+  ctx.rotate(rot);
+
+  ctx.fillStyle = col;
+  for (let i = 0; i < g.n; i++) {
+    ctx.save();
+    ctx.rotate(i / g.n * 6.2832);
+    ctx.fillRect(-g.r * 0.095, -g.r * 1.15, g.r * 0.19, g.r * 0.22);
+    ctx.restore();
+  }
+
+  // 环形盘面：实心盘会把人整块盖掉，挖空才看得见被卷进去的过程
+  ctx.beginPath();
+  ctx.arc(0, 0, g.r, 0, 6.2832);
+  ctx.arc(0, 0, g.r * 0.80, 0, 6.2832, true);
+  ctx.fillStyle = col;
+  ctx.fill();
+
+  for (let i = 0; i < 6; i++) {
+    ctx.save();
+    ctx.rotate(i / 6 * 6.2832);
+    ctx.fillRect(-g.r * 0.045, -g.r * 0.80, g.r * 0.09, g.r * 0.54);
+    ctx.restore();
+  }
+
+  ctx.beginPath();
+  ctx.arc(0, 0, g.r * 0.28, 0, 6.2832);
+  ctx.fillStyle = col;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(0, 0, g.r * 0.13, 0, 6.2832);
+  ctx.fillStyle = '#0e0e0f';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// ---------- 被齿轮带走的人 ----------
+
+function rider(ctx, t) {
+  const th = -1.5708 + t * RATE;
+  const px = G1.x + Math.cos(th) * G1.r;
+  const py = G1.y + Math.sin(th) * G1.r;
+
+  let pose, alpha = 1, scale = 0.86;
+  if (t < 2.4) {
+    pose = FIG.spasm(t, 0.85);
+  } else if (t < 3.6) {
+    // 进入咬合点：被两片齿压扁
+    const k = (t - 2.4) / 1.2;
+    pose = FIG.spasm(t, 1);
+    scale = 0.86 * (1 - 0.45 * k);
+    pose.legL = [1.2, 0.4];
+    pose.legR = [-1.2, -0.4];
+  } else {
+    alpha = Math.max(0, 1 - (t - 3.6) / 0.55);
+    pose = FIG.spasm(t, 1);
+  }
+  if (alpha <= 0.01) return;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(px, py);
+  ctx.rotate(th + 1.5708);
+  pose.x = 0;
+  pose.y = 0;
+  pose.s = scale;
+  FIG.draw(ctx, pose);
+  ctx.restore();
+}
+
+// 从下方管道被吐出来：身体已经不是人形了
+function eject(ctx, t) {
+  if (t < 5.2) return;
+  const d = t - 5.2;
+  const x = 720;
+  const y = 980 - Math.max(0, 80 - d * 320);
+  const pose = FIG.spasm(t * 1.6, 0.7);
+  pose.x = x;
+  pose.y = y;
+  pose.s = 0.92;
+  pose.legL = [-1.35, -0.55];
+  pose.legR = [1.45, 0.62];
+  pose.armL = [-1.6, -0.4];
+  pose.armR = [1.5, 0.35];
+  pose.headTilt = 0.5;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(1.42);
+  pose.x = 0;
+  pose.y = 0;
+  FIG.draw(ctx, pose);
+  ctx.restore();
+}
+
+// ---------- 机器内部 ----------
+
+function shell(ctx) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#3a3a37');
+  g.addColorStop(0.55, '#57574f');
+  g.addColorStop(1, '#333330');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // 铁板拼缝与铆钉：把人包在机器肚子里
+  ctx.strokeStyle = 'rgba(20,20,20,0.55)';
+  ctx.lineWidth = 4;
+  for (let i = 1; i < 6; i++) {
+    ctx.beginPath();
+    ctx.moveTo(0, i * 190);
+    ctx.lineTo(W, i * 190);
+    ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(20,20,20,0.55)';
+  for (let i = 0; i < 6; i++) {
+    for (let j = 0; j < 13; j++) {
+      ctx.beginPath();
+      ctx.arc(58 + j * 108, 40 + i * 190, 6, 0, 6.2832);
+      ctx.fill();
+    }
+  }
+
+  // 下方的排出口
+  ctx.fillStyle = '#141415';
+  ctx.beginPath();
+  ctx.ellipse(720, 1006, 168, 62, 0, 0, 6.2832);
+  ctx.fill();
+  ctx.strokeStyle = P.ink;
+  ctx.lineWidth = 10;
+  ctx.stroke();
+}
+
+// ---------- 时间轴 ----------
+
+function titleCard(ctx, t) {
+  ctx.fillStyle = '#07070a';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.globalAlpha = FILM.smooth(t / 0.26);
+  ctx.strokeStyle = 'rgba(226,220,204,0.48)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.ellipse(W / 2, H / 2, 540, 150, 0, 0, 6.2832);
+  ctx.stroke();
+  ctx.font = '40px "SimSun",serif';
+  ctx.fillStyle = 'rgba(230,224,210,0.95)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('他终于成了机器的一部分。', W / 2, H / 2);
+  ctx.restore();
+}
+
+function scene(ctx, t) {
+  if (t < 1.3) { titleCard(ctx, t); return; }
+  const lt = t - 1.3;
+
+  shell(ctx);
+
+  const rot = lt * RATE;
+  gearShape(ctx, G1, rot, '#232321');
+  gearShape(ctx, G2, -rot * (G1.r / G2.r), '#1b1b1a');
+
+  rider(ctx, lt);
+  eject(ctx, lt);
+
+  // 咬合处的火星：金属碾过活物时唯一的光
+  if (lt > 2.2 && lt < 4.6) {
+    const k = Math.min(1, Math.max(0, (lt - 2.2) / 0.6)) * Math.min(1, (4.6 - lt) / 0.8);
+    for (let i = 0; i < 14; i++) {
+      const a = i * 2.4 + lt * 9;
+      const rr = 40 + ((i * 97 + lt * 520) % 190);
+      ctx.beginPath();
+      ctx.arc(720 + Math.cos(a) * rr * 0.7, 572 + Math.sin(a) * rr, 3 + (i % 3), 0, 6.2832);
+      ctx.fillStyle = 'rgba(240,236,222,' + (0.75 * k).toFixed(3) + ')';
+      ctx.fill();
+    }
+  }
+}
+
+window.__seek = (ms) => {
+  const t = ms / 1000;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, W, H);
+  scene(c, t);
+  FILM.finish(t, { grain: 0.20 });
+};
+window.__seek(0);
+</script>
+</body>
+</html>

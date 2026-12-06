@@ -1794,6 +1794,11 @@ def ensure_running(cfg: Dict[str, str], settle: float = 6.0) -> int:
 
 
 def main() -> int:
+    try:  # Windows 控制台默认 GBK，print ✔ 会 UnicodeEncodeError 崩；只加容错不改编码，否则按 locale 解码的调用方会失败
+        sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description="大白节点侧自动更新器")
     ap.add_argument("--root", default="", help="安装目录")
     ap.add_argument("--state", default="", help="状态/备份目录")

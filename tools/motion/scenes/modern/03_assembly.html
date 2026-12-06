@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":15,"fps":24,"size":"1440x1080"}'>
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="../../lib/film.js"></script>
+<script src="../../lib/figure.js"></script>
+<script>
+const cv = document.getElementById('c');
+const c = FILM.setup(cv, 24);
+const W = FILM.W, H = FILM.H;
+const P = FILM.PAL;
+
+const GY = 1012;
+// 带子高度由人的手决定：工人 s=1.16 时手在 y≈870，
+// 带面必须落在那里，否则“拧螺丝”只是个摆在腰间的动作
+const BAND = { y0: 760, y1: 940 };
+const WX = 648;                       // 工人站位
+
+// 带的位移必须是时间的解析函数：逐帧累加会让两次渲染不一致
+function bandPos(t) {
+  if (t < 6) return t * 100;
+  const d = t - 6;
+  return 600 + d * 100 + d * d * 60;
+}
+
+// ---------- 流水线 ----------
+
+function band(ctx, t) {
+  const p = bandPos(t);
+  // 带面用中灰：工人是纯黑，带子再深两者就糊成一块，
+  // 分不清“人在带子前”还是“人被吸进了带子”
+  ctx.fillStyle = P.mid;
+  ctx.fillRect(0, BAND.y0, W, BAND.y1 - BAND.y0);
+
+  ctx.strokeStyle = '#565650';
+  ctx.lineWidth = 7;
+  for (let i = -3; i < 44; i++) {
+    const x = ((i * 62 + p) % 2728) - 60;
+    ctx.beginPath();
+    ctx.moveTo(x, BAND.y0);
+    ctx.lineTo(x - 74, BAND.y1);
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = P.ink;
+  ctx.lineWidth = 9;
+  for (const y of [BAND.y0, BAND.y1]) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+    ctx.stroke();
+  }
+
+  // 滚轮：辐条跟着带走，转速直接读出带子的快慢
+  for (let i = 0; i < 8; i++) {
+    const x = 92 + i * 182;
+    const r = 30;
+    ctx.beginPath();
+    ctx.arc(x, BAND.y1 + 16, r, 0, 6.2832);
+    ctx.fillStyle = P.ink;
+    ctx.fill();
+    const a = p / r;
+    ctx.beginPath();
+    ctx.moveTo(x - Math.cos(a) * r * 0.82, BAND.y1 + 16 - Math.sin(a) * r * 0.82);
+    ctx.lineTo(x + Math.cos(a) * r * 0.82, BAND.y1 + 16 + Math.sin(a) * r * 0.82);
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = P.mid;
+    ctx.stroke();
+  }
+}
+
+function part(ctx, x, y) {
+  ctx.fillStyle = P.paper;
+  ctx.fillRect(x - 56, y - 44, 112, 88);
+  ctx.strokeStyle = P.ink;
+  ctx.lineWidth = 6;
+  ctx.strokeRect(x - 56, y - 44, 112, 88);
+  ctx.beginPath();
+  ctx.arc(x, y, 18, 0, 6.2832);
+  ctx.fillStyle = P.ink;
+  ctx.fill();
+}
+
+function parts(ctx, t) {
+  const p = bandPos(t);
+  for (let i = 0; i < 12; i++) {
+    const x = ((p + i * 268) % 3216) - 200;
+    if (x < -170 || x > W + 170) continue;
+    part(ctx, x, (BAND.y0 + BAND.y1) / 2);
+  }
+}
+
+// ---------- 车间顶部与老板的手 ----------
+
+function workshop(ctx) {
+  ctx.fillStyle = P.ink;
+  ctx.fillRect(0, 0, W, 118);
+  ctx.fillStyle = P.dark;
+  for (let i = 0; i < 9; i++) {
+    ctx.fillRect(i * 176 - 20, 118, 26, 44);
+  }
+  ctx.fillRect(0, 158, W, 20);
+
+  // 上方空间不能空着：机器的重量感全压在这里
+  ctx.fillStyle = P.ink;
+  ctx.fillRect(214, 178, 40, 240);
+  ctx.fillRect(1096, 178, 46, 196);
+  ctx.fillRect(196, 404, 76, 26);
+  ctx.fillRect(1078, 360, 82, 24);
+  ctx.fillRect(0, 470, 300, 30);
+  ctx.fillRect(880, 470, 560, 30);
+
+  // 三个大齿轮：机器在画面里占的体积必须大于人
+  const gear = (gx, gy, r, n, rot) => {
+    ctx.save();
+    ctx.translate(gx, gy);
+    ctx.rotate(rot);
+    ctx.fillStyle = P.dark;
+    for (let i = 0; i < n; i++) {
+      ctx.save();
+      ctx.rotate(i / n * 6.2832);
+      ctx.fillRect(-r * 0.11, -r * 1.16, r * 0.22, r * 0.24);
+      ctx.restore();
+    }
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, 6.2832);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.30, 0, 6.2832);
+    ctx.fillStyle = P.paper;
+    ctx.fill();
+    ctx.restore();
+  };
+  gear(392, 372, 118, 14, 0.3);
+  gear(590, 318, 78, 12, -0.5);
+  gear(962, 388, 96, 13, 0.9);
+}
+
+// 老板的手：一颗纽扣就能概括的阶级——只看得见袖口和拳头
+function boss(ctx, t) {
+  const kx = 1216, ky = 236;
+  const a = -2.0 + Math.max(0, t - 5.4) * 1.5;
+  ctx.beginPath();
+  ctx.arc(kx, ky, 66, 0, 6.2832);
+  ctx.fillStyle = P.ink;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(kx, ky, 36, 0, 6.2832);
+  ctx.fillStyle = P.dark;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(kx, ky);
+  ctx.lineTo(kx + Math.cos(a) * 52, ky + Math.sin(a) * 52);
+  ctx.lineWidth = 11;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = P.paper;
+  ctx.stroke();
+
+  // 拳头
+  FIG.disc(ctx, kx + 6, ky - 82, 44, 36, -0.26, P.ink);
+  // 袖口
+  FIG.tube(ctx, { x: kx + 40, y: ky - 108 }, { x: kx + 150, y: ky - 214 }, 40, P.ink);
+  ctx.fillStyle = P.paper;
+  FIG.disc(ctx, kx + 52, ky - 122, 7, 7, 0, P.paper);
+}
+
+// ---------- 工人 ----------
+
+function worker(ctx, t) {
+  const spd = Math.min(7, 1 + Math.max(0, t - 5.2) * 1.25);
+  let pose;
+
+  if (t >= 12.2) {
+    // 被带子卷走：手脚都成了零件
+    const d = t - 12.2;
+    pose = FIG.spasm(t, 1);
+    pose.x = WX + d * 470;
+    pose.y = GY - 40 - Math.min(300, d * 400);
+    pose.legL = [1.1, 0.5];
+    pose.legR = [-1.3, -0.5];
+  } else if (t >= 9.0) {
+    // 手已经不听使唤，人还在原地抖
+    const amp = Math.min(1, (t - 9.0) * 0.7);
+    pose = FIG.spasm(t, amp);
+    pose.x = WX;
+    pose.y = GY - Math.min(46, (t - 9.0) * 26);
+  } else {
+    pose = FIG.tighten(t, 0.9 + spd * 0.72);
+    pose.x = WX;
+    pose.y = GY;
+  }
+
+  pose.s = 1.24;
+  pose.lean = (pose.lean || 0) + 0.16;
+  pose.headTilt = (pose.headTilt || 0) + 0.10;
+  pose.eye = t > 9.0 ? 2 : 0.8;
+  FIG.draw(ctx, pose);
+
+  // 扳手跟着手：手在 (WX+14, 872) 附近，杆必须从手里长出来
+  if (t < 12.2) {
+    const sway = t > 9.0 ? Math.sin(t * 11) * 16 : Math.sin(t * 6) * 5;
+    ctx.save();
+    ctx.translate(WX + 14 + sway, 866);
+    ctx.rotate(-0.34 + sway * 0.012);
+    ctx.fillStyle = P.ink;
+    ctx.fillRect(-9, -92, 18, 96);
+    ctx.beginPath();
+    ctx.arc(0, -98, 19, 0, 6.2832);
+    ctx.fillStyle = P.ink;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, -98, 8.5, 0, 6.2832);
+    ctx.fillStyle = P.paper;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ---------- 时间轴 ----------
+
+function titleCard(ctx, t) {
+  ctx.fillStyle = '#07070a';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.globalAlpha = FILM.smooth(t / 0.26);
+  ctx.strokeStyle = 'rgba(226,220,204,0.48)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.ellipse(W / 2, H / 2, 400, 150, 0, 0, 6.2832);
+  ctx.stroke();
+  ctx.font = '42px "SimSun",serif';
+  ctx.fillStyle = 'rgba(230,224,210,0.95)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('这是他的工作。', W / 2, H / 2);
+  ctx.restore();
+}
+
+function scene(ctx, t) {
+  if (t < 1.3) { titleCard(ctx, t); return; }
+  const lt = t - 1.3;
+
+  ctx.fillStyle = P.paper;
+  ctx.fillRect(0, 0, W, H);
+
+  workshop(ctx);
+  band(ctx, lt);
+  parts(ctx, lt);
+
+  ctx.fillStyle = P.dark;
+  ctx.fillRect(0, GY, W, H - GY);
+
+  worker(ctx, lt);
+  boss(ctx, lt);
+
+  // 加速后画面轻微震：机器一旦跑起来，人站的地方就不稳了
+  if (lt > 6) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.fillStyle = 'rgba(120,120,112,' + Math.min(0.22, (lt - 6) * 0.05).toFixed(3) + ')';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+}
+
+window.__seek = (ms) => {
+  const t = ms / 1000;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, W, H);
+  scene(c, t);
+  FILM.finish(t, { grain: 0.17 + Math.max(0, Math.min(0.5, (t - 8) * 0.08)) });
+};
+window.__seek(0);
+</script>
+</body>
+</html>

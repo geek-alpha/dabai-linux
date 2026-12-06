@@ -33,6 +33,10 @@ import music_lib
 
 router = APIRouter()
 
+# 设备只有 esp-libhelix-mp3：只能吃 MP3。喜马拉雅一律 m4a/AAC，进不了这条链，
+# 即便搜到了也必须排除，否则选上去只能报「拿不到直链」。
+_DEVICE_SOURCES = ('kuwo', 'netease', 'kugou')
+
 # 歌词缓存目录（量小：一首一个 .lrc）
 _LYRIC_DIR = Path(__file__).resolve().parent / 'data' / 'xz_lyrics'
 # LRCLIB 要求 UA 能识别出应用，写个带地址的
@@ -151,16 +155,16 @@ def _score(song: dict, name: str, artist: str) -> int:
         s += 6
     if song.get('vip'):
         s -= 3
-    if song.get('source') == 'kuwo':
-        s += 1  # 酷我能稳定拿到 MP3 直链，优先
+    if song.get('source') in ('kuwo', 'kugou'):
+        s += 1  # 酷我/酷狗能稳定拿到 MP3 直链，设备只认这个
     return s
 
 
 def _pick(name: str, artist: str, limit: int = 12):
     kw = f'{name} {artist}'.strip() if artist else name
-    songs = music_lib.search_all(kw, limit)
+    songs = [s for s in music_lib.search_all(kw, limit) if s.get('source') in _DEVICE_SOURCES]
     if not songs and artist:
-        songs = music_lib.search_all(name, limit)
+        songs = [s for s in music_lib.search_all(name, limit) if s.get('source') in _DEVICE_SOURCES]
     scored = [(sc, sg) for sg in songs
               for sc in (_score(sg, name, artist),) if sc is not None]
     if not scored:
@@ -172,7 +176,7 @@ def _pick(name: str, artist: str, limit: int = 12):
 def _resolve_audio(source: str, sid: str):
     if source == 'kuwo':
         return _to_http(_kw_resolve_mp3(sid))
-    return _to_http(music_lib.resolve('netease', sid))
+    return _to_http(music_lib.resolve(source, sid))
 
 
 @router.get('/api/music/xz/song')
@@ -192,7 +196,8 @@ def xz_song(request: Request, song: str = '', artist: str = '',
     audio = _resolve_audio(best['source'], best['id'])
     if not audio:
         # 首选项拿不到直链（VIP/版权）时，退而求其次换下一首非噪声结果
-        for cand in music_lib.search_all(want, 12)[:6]:
+        for cand in [c for c in music_lib.search_all(want, 12)
+                     if c['source'] in _DEVICE_SOURCES][:6]:
             if cand['id'] == best['id'] or _score(cand, want, artist) is None:
                 continue
             audio = _resolve_audio(cand['source'], cand['id'])

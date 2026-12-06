@@ -330,6 +330,11 @@ def do_log(entry: dict) -> None:
 
 
 def main() -> int:
+    try:  # Windows 控制台默认 GBK，print ✔ 会 UnicodeEncodeError 崩；只加容错不改编码，否则按 locale 解码的调用方会失败
+        sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(
         description="一键发布大白新版本（本地串步骤，发布实现仍只有 CI 一个）",
         formatter_class=argparse.RawDescriptionHelpFormatter,

@@ -781,11 +781,46 @@ def _estimate_record_tokens(m: dict) -> int:
     return t
 
 
-def _cap_tool_calls(tool_calls, max_chars: int):
-    """截断工具调用里 arguments 文本（id/type/function.name 结构一律不动）。
+def _shrink_args_json(args: str, max_chars: int) -> str:
+    """把超长 arguments 压成「仍是合法 JSON」的短串。
 
-    只截文本不动结构：function-calling 历史仍然合法（提供方不会 400），
-    旧调用的参数细节被压缩——它们对下一轮几乎没有价值。
+    为什么不直接 args[:n] + "…"（2026-11-29 事故）：OpenAI 兼容服务端会把
+    arguments 当 JSON 解析，硬切出来的半截 JSON 一律 5xx
+    （llama.cpp: "Failed to parse tool call arguments as JSON ... missing closing quote"）。
+    云端渠道不校验，所以这个 bug 只在换成严格服务端时爆炸——历史里攒下 14 条，
+    整个会话对本地模型永久不可用。
+    """
+    if len(args) <= max_chars:
+        return args
+    try:
+        obj = json.loads(args)
+    except Exception:
+        return "{}"
+    if not isinstance(obj, dict):
+        return "{}"
+    # 从最长的字符串值开始砍：参数里真正占地方的就是 command/content 这类长文本
+    for _ in range(12):
+        cur = json.dumps(obj, ensure_ascii=False)
+        if len(cur) <= max_chars:
+            return cur
+        victims = [(len(v), k) for k, v in obj.items() if isinstance(v, str) and len(v) > 8]
+        if not victims:
+            break
+        victims.sort(reverse=True)
+        _, key = victims[0]
+        over = len(cur) - max_chars
+        keep = max(8, len(obj[key]) - over - 8)
+        obj[key] = obj[key][:keep] + "…"
+    obj = {k: ("…" if isinstance(v, str) and len(v) > 8 else v) for k, v in obj.items()}
+    cur = json.dumps(obj, ensure_ascii=False)
+    return cur if len(cur) <= max_chars else "{}"
+
+
+def _cap_tool_calls(tool_calls, max_chars: int):
+    """压缩工具调用里 arguments 文本（id/type/function.name 结构一律不动）。
+
+    上次改这个函数的注释写「只截文本不动结构，提供方不会 400」——错了，见
+    _shrink_args_json 的事故记录。现在保证：无论怎么压，arguments 始终可 json.loads。
     """
     if not max_chars or not isinstance(tool_calls, list):
         return tool_calls
@@ -799,7 +834,18 @@ def _cap_tool_calls(tool_calls, max_chars: int):
             args = fn.get("arguments")
             if isinstance(args, str) and len(args) > max_chars:
                 fn = dict(fn)
-                fn["arguments"] = args[:max_chars] + "…"
+                fn["arguments"] = _shrink_args_json(args, max_chars)
+                tc = dict(tc)
+                tc["function"] = fn
+            elif not isinstance(args, str):
+                # 非字符串（已是 dict/None）：规范要求字符串，先归一，免得同一份
+                # 坏形状从历史一路带到线上
+                fn = dict(fn)
+                try:
+                    fn["arguments"] = args if isinstance(args, str) else json.dumps(
+                        args or {}, ensure_ascii=False)
+                except Exception:
+                    fn["arguments"] = "{}"
                 tc = dict(tc)
                 tc["function"] = fn
         out.append(tc)
@@ -1469,12 +1515,14 @@ class ChatMemory:
         # 侧任务独立链路（None = 跟随主链路，默认）
         self._aux_client = None
         self._aux_model = None
+        self._llm_extra = None
         # aux 失败过一次就就地停用：否则模型名写错会每轮白付一次失败调用
         self._aux_broken = False
 
     # ==================== 会话管理 ====================
 
-    def set_llm_client(self, client, model_name: str, aux: dict = None):
+    def set_llm_client(self, client, model_name: str, aux: dict = None,
+                       llm_extra: dict = None):
         """设置 LLM 客户端，用于生成高质量摘要和提取长期记忆。
 
         Args:
@@ -1482,7 +1530,11 @@ class ChatMemory:
             model_name: 模型名称
             aux: 侧任务独立链路 {"client": obj, "model": str}；None 或字段缺失 =
                  跟随主链路（默认）。摘要/记忆提取走更便宜的模型，主对话不受影响。
+            llm_extra: 该提供方的请求附加参数（如本地量化模型必须关思考）。侧任务
+                 与主链路同源时同样需要——否则主对话 19 秒出字，摘要却在后台把
+                 同一模型再开一遍思考，一句话被它拖到 90 秒才收尾。
         """
+        self._llm_extra = dict(llm_extra) if isinstance(llm_extra, dict) else None
         self._llm_client = client
         self._llm_model = model_name
         a = aux if isinstance(aux, dict) else {}
@@ -1507,11 +1559,12 @@ class ChatMemory:
         # 兜底：保证 role=tool 消息带 tool_call_id（与主智能体同一规范函数），
         # 否则发给 OpenAI 兼容提供方会被 400（missing field tool_call_id）
         try:
-            from agent import _normalize_tool_rounds
+            from agent import _merge_system_messages, _normalize_tool_rounds
             _msgs = kwargs.get("messages") or []
             if _msgs:
                 kwargs = dict(kwargs)
-                kwargs["messages"] = _normalize_tool_rounds(_msgs)
+                kwargs["messages"] = _merge_system_messages(
+                    _normalize_tool_rounds(_msgs))
         except Exception:
             pass
         try:
@@ -1521,6 +1574,12 @@ class ChatMemory:
             runtime = None
         use_aux = bool(self._aux_client is not None and self._aux_model
                        and not self._aux_broken)
+        # 关思考之类的提供方参数只在「和主链路同一个模型」时才能沿用：aux 换了
+        # 另一个供应商，把主链路参数硬套过去可能直接 400。
+        if (self._llm_extra and "extra_body" not in kwargs
+                and not (use_aux and self._aux_model != self._llm_model)):
+            kwargs = dict(kwargs)
+            kwargs["extra_body"] = dict(self._llm_extra)
         if use_aux:
             kwargs = dict(kwargs)
             kwargs["model"] = self._aux_model

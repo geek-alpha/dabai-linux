@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -59,17 +60,30 @@ def test_token_missing_returns_empty(monkeypatch, tmp_path):
 def test_platform_secrets_paths(monkeypatch):
     import pathlib
 
-    # 钉 os.name 的同时必须把 Path 钉成 PosixPath：os.name == "nt" 时
-    # Path.__new__ 会分派到 WindowsPath，而 WindowsPath 在非 Windows 上直接抛
-    # UnsupportedOperation（只验路径拼接逻辑，不需要真的模拟 Windows 文件系统）。
-    monkeypatch.setattr(sp, "Path", pathlib.PosixPath)
+    # 钉 os.name 的同时必须把 Path 钉成对应的纯路径类：真 Path 在这两种情况下都会抛
+    # （PosixPath 在 Windows 上、WindowsPath 在非 Windows 上都是 UnsupportedOperation）。
+    # 纯路径类只算路径拼接、不碰文件系统，足以验这两条分支。
+    real_windows = os.name == "nt"
 
+    def _pure(cls):
+        """纯路径类 + home()：home 只在 Path 上，纯路径类没跟进。"""
+        class _WithHome(cls):
+            @classmethod
+            def home(cls):
+                return cls(os.path.expanduser("~"))
+        return _WithHome
+
+    nt_path = pathlib.Path if real_windows else _pure(pathlib.PureWindowsPath)
+    posix_path = _pure(pathlib.PurePosixPath) if real_windows else pathlib.Path
+
+    monkeypatch.setattr(sp, "Path", nt_path)
     monkeypatch.setattr(sp.os, "name", "nt")
     monkeypatch.setenv("APPDATA", r"C:\Users\x\AppData\Roaming")
     got = [str(p) for p in sp.secrets_env_candidates()]
     assert any("dabai" in p and "secrets.env" in p for p in got)
     assert not any(p.startswith("/etc/") for p in got)
 
+    monkeypatch.setattr(sp, "Path", posix_path)
     monkeypatch.setattr(sp.os, "name", "posix")
     got = [str(p) for p in sp.secrets_env_candidates()]
     assert "/etc/dabai/secrets.env" in got

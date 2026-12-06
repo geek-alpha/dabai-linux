@@ -6,7 +6,7 @@ import type {
   RlStatusPayload,
   ServerMessage,
 } from '../types/ws-protocol.js';
-import { resolveUserId } from '../core/uid.ts';
+import { resolveDeviceId, resolveUserId } from '../core/uid.ts';
 
 export default (function init(App: AppKernel) {
   const {
@@ -275,7 +275,8 @@ export default (function init(App: AppKernel) {
       const uid = resolveUserId();
       App.ws.send(JSON.stringify({
         type: 'set_user',
-        user_id: uid
+        user_id: uid,
+        device_id: resolveDeviceId(),
       } satisfies ClientMessage));
 
       // 同步当前角色形象与背景场景给 AI
@@ -607,7 +608,7 @@ export default (function init(App: AppKernel) {
         // 工具调用结果：回填到工具链对应步骤
         if (App.noteTurnActivity) App.noteTurnActivity();
         App._toolRunningSince = 0;
-        if (App.toolChainResult) App.toolChainResult(msg.tool_name, msg.result, msg.success);
+        if (App.toolChainResult) App.toolChainResult(msg.tool_name, msg.result, msg.success, msg.result_id, msg.result_chars);
         break;
       case 'tool_call_progress':
         // 工具执行心跳：更新当前运行步骤的已运行时长（长任务反馈）
@@ -914,10 +915,19 @@ export default (function init(App: AppKernel) {
           {
             const mode = args.mode;
             switch (mode) {
-              case 'auto_voice':
+              case 'auto_voice': {
+                // 唤醒词开着时麦克风只归它：AI 自己切常听会把「每句话先叫一声」直接废掉，
+                // 用户看到的就是「没喊它也在听、随口的话被录成提问」
+                const wakeOn = localStorage.getItem('dabai.wake') !== '0';
+                if (wakeOn) {
+                  const w = localStorage.getItem('dabai.wakeWord') || '大白';
+                  App.showToast('唤醒词已开启，说「' + w + '」叫我；想连续聊请手动点麦克风');
+                  break;
+                }
                 App.setVoiceMode('auto');
                 App.showToast('AI 切换到了自动对话模式 🎙️');
                 break;
+              }
               case 'press_voice':
                 App.setVoiceMode('press');
                 App.showToast('AI 切换到了按住说话模式');
@@ -1273,15 +1283,29 @@ export default (function init(App: AppKernel) {
     App.rlHeartbeat = setTimeout(rlHeartbeatTick, 30000);
   };
   App.sendAudioBase64 = function sendAudioBase64(b64, mimeType) {
+    // 走到这里时界面已经在「正在回复」（录音一停就 setState(THINKING)+showTyping），
+    // 所以每条失败分支都必须把界面收回来：只弹个 toast 就 return，打字指示器会一直
+    // 转下去，用户看到的就是「一直显示在回复，但就是不回复」。
+    const abortSend = () => {
+      App.removeTyping();
+      App.setState(App.State.IDLE);
+      App.ensureWSAlive('语音发送失败');
+    };
     if (!App.ws || App.ws.readyState !== WebSocket.OPEN) {
-      App.showToast('未连接到服务器');
+      App.showToast('未连接到服务器，这次语音没发出去');
+      abortSend();
       return;
     }
-    App.ws.send(JSON.stringify({
-      type: 'audio',
-      data: b64,
-      mime_type: mimeType || 'audio/webm'
-    } satisfies ClientMessage));
+    try {
+      App.ws.send(JSON.stringify({
+        type: 'audio',
+        data: b64,
+        mime_type: mimeType || 'audio/webm'
+      } satisfies ClientMessage));
+    } catch (e) {
+      App.showToast('语音没发出去，正在重连');
+      abortSend();
+    }
   };
   /* ============================================================
    *  DSH 桥接：AI 助手任务确认 / 进度 / 结果

@@ -440,6 +440,8 @@ export default (function init(App: AppKernel) {
       App._micStreamReleaseTimer = null;
       // 如果当前仍在自动模式或正在录音，不要释放
       if (App.voiceMode === 'auto' || App.isRecording) return;
+      // 唤醒词的 KWS 借的是同一路流，它还在听就不能停轨（停了就永远收不到音频）
+      if (App._micHolders && App._micHolders.size > 0) return;
       if (App.micStream) {
         console.log('[VAD] 延迟释放麦克风流');
         App.micStream.getTracks().forEach(t => t.stop());

@@ -165,7 +165,9 @@ def test_budget_restore_continues_accounting():
     assert b.state() == "warn"
 
 
-def test_suggest_prefers_targeted_test():
+def test_suggest_prefers_targeted_test(monkeypatch):
+    # 测试不跟真实 project_session.json 走：当前激活的可能是别的项目。
+    monkeypatch.setattr(delivery, "_project_root", lambda: str(BASE))
     cmds = delivery.suggest_commands(["harness/delivery.py"])
     assert cmds and "tests/test_delivery.py" in cmds[0]
 

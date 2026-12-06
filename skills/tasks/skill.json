@@ -791,6 +791,24 @@
               "type": "string",
               "description": "这次交付要达成什么（一句话，可验收）"
             },
+            "intent": {
+              "type": "string",
+              "description": "用户真正要的结果（不是表面动作）：例如‘用户能稳定完成登录’，而非‘改一行代码’；开放式或纠偏任务务必写"
+            },
+            "constraints": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "必须保留的现有功能、数据、接口或行为；用于防局部修复破坏全局（可选，最多 12 条）"
+            },
+            "risks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "关键影响面/回归风险：调用方、相邻流程、边界条件、兼容性（可选）"
+            },
             "title": {
               "type": "string",
               "description": "任务短标题（省略则取 goal 前 40 字）"
@@ -913,6 +931,24 @@
             "layout": {
               "type": "string",
               "description": "补写/更新目录与接口约定（派发的子智能体会共用）"
+            },
+            "intent": {
+              "type": "string",
+              "description": "补写/更新用户真正要的结果"
+            },
+            "constraints": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "补写/更新必须保留的现有行为、数据、接口"
+            },
+            "risks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "补写/更新关键影响面与回归风险"
             }
           }
         }

@@ -14,6 +14,7 @@ import pytest
 from agent import (
     _StreamIdleTimeout,
     _is_transient_stream_error,
+    _iter_with_heartbeat,
     _stream_first_byte_timeout,
     _stream_idle_timeout,
     _watchdog_stream,
@@ -129,3 +130,55 @@ def test_first_byte_timeout_config_reads_settings(monkeypatch):
     assert 10.0 <= _stream_first_byte_timeout() <= 900.0
     monkeypatch.setattr("agent.load_config", lambda: {})
     assert _stream_first_byte_timeout() == 180.0
+
+
+def test_local_provider_gets_patient_defaults():
+    """本地推理（127.0.0.1 / Ollama）默认放宽：首包 900s、块间隔 300s。
+
+    本地大 prompt 预填充要几分钟，180s 掐断 + 重发只会让请求在本地单槽排队，
+    用户端表现为「一直没显示」。
+    """
+    cfg = {"base_url": "http://127.0.0.1:8099/v1", "agent": {}}
+    assert _stream_first_byte_timeout(cfg) == 900.0
+    assert _stream_idle_timeout(cfg) == 300.0
+    # 显式配置仍然优先于本地默认
+    cfg["agent"]["stream_first_byte_timeout"] = 120
+    cfg["agent"]["stream_idle_timeout"] = 60
+    assert _stream_first_byte_timeout(cfg) == 120.0
+    assert _stream_idle_timeout(cfg) == 60.0
+
+
+def test_heartbeat_emits_status_without_breaking_stream():
+    """等待期间发心跳状态，但 chunk 一个不丢、顺序不变。"""
+
+    async def _slow():
+        await asyncio.sleep(0.12)
+        yield "a"
+        yield "b"
+
+    async def _body():
+        events = []
+        async for kind, data in _iter_with_heartbeat(_slow(), 0.05):
+            events.append((kind, data))
+        return events
+
+    events = _run(_body())
+    assert [d for k, d in events if k == "chunk"] == ["a", "b"]
+    assert any(k == "status" for k, _ in events)
+
+
+def test_heartbeat_propagates_idle_timeout():
+    """心跳不能吞掉看门狗超时：超时仍抛出，交给外层前缀去重重建流。"""
+
+    async def _hang():
+        await asyncio.Event().wait()
+        yield "never"
+
+    async def _body():
+        with pytest.raises(_StreamIdleTimeout):
+            async for _ in _iter_with_heartbeat(
+                    _watchdog_stream(_hang(), first_byte_timeout=0.1,
+                                     idle_timeout=0.1), 0.03):
+                pass
+
+    _run(_body())

@@ -1217,35 +1217,74 @@ export default (function init(App: AppKernel) {
   /* ========== 眨眼增强系统：五种等概率 ========== */
   App.blinkType = 'normal'; // 'normal' | 'slow' | 'double' | 'winkLeft' | 'winkRight' | 'closeHold'
   App.blinkPhase = 0; // 当前眨眼阶段进度 0~1
-  App.blinkDuration = 0.15; // 当前眨眼的持续时间
+  App.blinkDuration = 0.2; // 当前眨眼的持续时间（整次，含落睑/保持/抬睑）
+
+  /* 真实眨眼曲线：真人落睑快（约占整次 30%）、闭住极短、抬睑稍慢且末端速度归零。
+     p 在 0~1，端点恒返回 0（全睁），所以相邻帧不会跳变——
+     旧实现用 |cos(pπ)| 得到「闭→睁→闭」，开头结尾各一次硬跳，这就是眨眼卡的根源。 */
+  App.blinkCurve = function blinkCurve(p, closeAt, holdUntil) {
+    if (!(p > 0)) return 0; // 含 NaN 兜底
+    if (p >= 1) return 0;
+    if (p < closeAt) {
+      const x = p / closeAt;
+      return x * x * (3 - 2 * x); // smoothstep 落下
+    }
+    if (p < holdUntil) return 1; // 闭眼保持
+    const x = (p - holdUntil) / (1 - holdUntil);
+    const inv = 1 - x;
+    return inv * inv * (3 - 2 * inv); // smoothstep 抬起，末端恰为 0
+  };
+
+  /* 按眨眼类型给出当前帧的眼睑闭合度 0~1。
+     closeAt/holdUntil 决定落睑占整次的比例：真人落睑 60~200ms，
+     低帧率下占比太小时落睑会被压成 1~2 帧，看上去就是「一跳一跳」。 */
+  App.blinkShape = function blinkShape(p) {
+    switch (App.blinkType) {
+      case 'winkLeft':
+      case 'winkRight':
+        return App.blinkCurve(p, 0.22, 0.7); // 挤眼：落得快、闭得久
+      case 'closeHold':
+        return App.blinkCurve(p, 0.18, 0.82); // 全闭停留：几乎整段都闭着
+      case 'double': {
+        // 两下之间留全睁的间隔（占总时长 18%，30fps 下也有 2 帧），第二下略浅
+        if (p < 0.41) return App.blinkCurve(p / 0.41, 0.42, 0.48);
+        if (p < 0.59) return 0;
+        return App.blinkCurve((p - 0.59) / 0.41, 0.42, 0.48) * 0.92;
+      }
+      case 'slow':
+        return App.blinkCurve(p, 0.36, 0.46);
+      default:
+        return App.blinkCurve(p, 0.38, 0.44);
+    }
+  };
 
   // 调度下一个眨眼类型（五种等概率各 20%）
   App.scheduleNextBlink = function scheduleNextBlink() {
     const r = Math.random();
     if (r < 0.2) {
-      // 20% 普通眨眼
+      // 20% 普通眨眼：真人一次眨眼约 200~280ms
       App.blinkType = 'normal';
-      App.blinkDuration = 0.12 + Math.random() * 0.08; // 0.12~0.20s
+      App.blinkDuration = 0.2 + Math.random() * 0.08;
     } else if (r < 0.4) {
       // 20% 慢眨眼（放松、满足感）
       App.blinkType = 'slow';
-      App.blinkDuration = 0.35 + Math.random() * 0.2; // 0.35~0.55s
+      App.blinkDuration = 0.4 + Math.random() * 0.15;
     } else if (r < 0.6) {
-      // 20% 双连眨
+      // 20% 双连眨：两段各占 41%，中间 18% 全睁，太快会糊成一团
       App.blinkType = 'double';
-      App.blinkDuration = 0.1;
+      App.blinkDuration = 0.36 + Math.random() * 0.06;
     } else if (r < 0.8) {
       // 20% 挤眼（慢挤，50%左眼50%右眼）
       App.blinkType = Math.random() < 0.5 ? 'winkLeft' : 'winkRight';
-      App.blinkDuration = 0.35 + Math.random() * 0.2; // 0.35~0.55s 与慢眨眼同速
+      App.blinkDuration = 0.45 + Math.random() * 0.2; // 含较长闭眼保持
     } else {
       // 20% 全闭眼停留（仅空闲时，非空闲降级为慢眨眼）
       if (App.currentState === App.State.IDLE) {
         App.blinkType = 'closeHold';
-        App.blinkDuration = 0.7 + Math.random() * 0.6; // 0.7~1.3s
+        App.blinkDuration = 0.9 + Math.random() * 0.5;
       } else {
         App.blinkType = 'slow';
-        App.blinkDuration = 0.35 + Math.random() * 0.2;
+        App.blinkDuration = 0.4 + Math.random() * 0.15;
       }
     }
     App.blinkPhase = 0;
@@ -1525,13 +1564,23 @@ export default (function init(App: AppKernel) {
         if (Math.abs(App.smoothMouth - targetMouth) < 0.001) App.smoothMouth = targetMouth;
         if (App.smoothMouth < 0.005) App.smoothMouth = 0;
         if (App.exprNames.mouth) exp.setValue(App.exprNames.mouth, App.smoothMouth);
-        // 普通眨眼（Mixamo 播放期间不处理挤眼/双连眨等特殊眨眼）
+        // 眨眼（Mixamo 播放期间只走普通节奏，但共用同一套真实曲线）
         App.blinkTimer += dt;
-        if (App.blinkTimer > App.nextBlinkAt) {
-          App.blinkPhase = Math.min(1, (App.blinkPhase * App.blinkDuration + dt) / App.blinkDuration);
+        const mBlinkBlocked = !!(App.blinkSuppressed && App.blinkSuppressed());
+        if (mBlinkBlocked) {
+          // 抑制在眨眼途中生效时 VRM 会保留上一帧的闭合值，眼睑就停在半闭——看着像卡住
+          if (App.blinkPhase > 0) {
+            App.blinkPhase = 0;
+            App.blinkTimer = 0;
+            App.scheduleNextBlink();
+            App.nextBlinkAt = 1.5 + Math.random() * 3;
+            if (App.exprNames.blink) exp.setValue(App.exprNames.blink, 0);
+          }
+        } else if (App.blinkTimer > App.nextBlinkAt) {
+          const mBlinkDur = Math.max(0.05, App.blinkDuration);
+          App.blinkPhase = Math.min(1, (App.blinkPhase * mBlinkDur + dt) / mBlinkDur);
           const p = App.blinkPhase;
-          const s = Math.abs(Math.cos(p * Math.PI));
-          if (App.exprNames.blink) exp.setValue(App.exprNames.blink, s);
+          if (App.exprNames.blink) exp.setValue(App.exprNames.blink, App.blinkShape(p));
           if (p >= 1) {
             if (App.exprNames.blink) exp.setValue(App.exprNames.blink, 0);
             App.blinkPhase = 0;
@@ -1719,11 +1768,20 @@ export default (function init(App: AppKernel) {
     const brUpper = breathWave(t - 0.27) * breathAmp;
     const bodySwayY = App.currentState === App.State.IDLE ? micro(App.idleEnergy, 0.7, 0.23, 0.35) * 0.012 * energy : 0;
     const bodySwayZ = App.currentState === App.State.IDLE ? micro(App.idleEnergy, 0.5, 0.19, 0.4) * 0.006 * energy : 0;
-    if (B.spine) B.spine.rotation.x = App.lerp(B.spine.rotation.x, poseVal('spine', 'x', brSpine), 0.08);
-    if (B.spine) B.spine.rotation.y = App.lerp(B.spine.rotation.y, poseVal('spine', 'y', bodySwayY), 0.08);
-    if (B.spine) B.spine.rotation.z = App.lerp(B.spine.rotation.z, poseVal('spine', 'z', bodySwayZ), 0.08);
-    if (B.chest) B.chest.rotation.x = App.lerp(B.chest.rotation.x, brChest * 0.75 + poseValAxis('chest', 'x') * blend, 0.08);
-    if (B.upperChest) B.upperChest.rotation.x = App.lerp(B.upperChest.rotation.x, brUpper * 0.5, 0.08);
+    // 表情动作偏移必须并入 lerp 目标：旧写法在帧末对它 += ，而这几条骨路每帧又被 lerp 拉向 base，
+    // 稳态会被放大到 ~1/0.08 = 12.5 倍；chest.z / upperChest.z 更糟——从来没有基准写入，
+    // += 只涨不落，一次动作就把身子永久歪向一侧（现象：一直往左倾，重启才恢复）
+    const moSpine = App.motionOffsets && App.motionOffsets.spine;
+    const moChest = App.motionOffsets && App.motionOffsets.chest;
+    const moUpper = App.motionOffsets && App.motionOffsets.upperChest;
+    const mv = (o: any, axis: string) => (o && typeof o[axis] === 'number' ? o[axis] : 0);
+    if (B.spine) B.spine.rotation.x = App.lerp(B.spine.rotation.x, poseVal('spine', 'x', brSpine) + mv(moSpine, 'x'), 0.08);
+    if (B.spine) B.spine.rotation.y = App.lerp(B.spine.rotation.y, poseVal('spine', 'y', bodySwayY) + mv(moSpine, 'y'), 0.08);
+    if (B.spine) B.spine.rotation.z = App.lerp(B.spine.rotation.z, poseVal('spine', 'z', bodySwayZ) + mv(moSpine, 'z'), 0.08);
+    if (B.chest) B.chest.rotation.x = App.lerp(B.chest.rotation.x, brChest * 0.75 + poseValAxis('chest', 'x') * blend + mv(moChest, 'x'), 0.08);
+    if (B.chest) B.chest.rotation.z = App.lerp(B.chest.rotation.z, mv(moChest, 'z'), 0.08);
+    if (B.upperChest) B.upperChest.rotation.x = App.lerp(B.upperChest.rotation.x, brUpper * 0.5 + mv(moUpper, 'x'), 0.08);
+    if (B.upperChest) B.upperChest.rotation.z = App.lerp(B.upperChest.rotation.z, mv(moUpper, 'z'), 0.08);
 
     // --- 颈部 + 姿态偏移 ---
     if (B.neck) {
@@ -1756,7 +1814,9 @@ export default (function init(App: AppKernel) {
         tX += -0.1;
         tY += 0.08;
       } else if (App.currentState === App.State.LISTENING) {
-        tX += 0.05;
+        // 「倾听」应该是抬头、身子往前探一点；原来加的是 +0.05 低头，与注视镜头自带
+        // 的 pitch 叠到 0.13，一进 LISTENING 就变成低头驼背（用户反馈「一直弯着腰」）
+        tX += -0.03;
         tY += -0.04;
       } else if (App.currentState === App.State.SPEAKING) {
         tY += Math.sin(t * 2.5) * 0.04;
@@ -1790,7 +1850,9 @@ export default (function init(App: AppKernel) {
       // 慢速平滑写入（0.045/帧 ≈ 约 1.1 秒到位）：头部动作更优雅，避免"甩头/生硬"
       B.head.rotation.y = App.lerp(B.head.rotation.y, tY, 0.045);
       B.head.rotation.x = App.lerp(B.head.rotation.x, tX, 0.045);
-      if (Math.abs(tZ) > 0.001) B.head.rotation.z = App.lerp(B.head.rotation.z, tZ, 0.045);
+      // z 必须无条件写：原写法只在 |tZ|>0.001 时写，动作结束 tZ 回 0 就再也不写，
+      // head.rotation.z 永远停在最后那个非零值——现象是「头一直歪着回不了」
+      B.head.rotation.z = App.lerp(B.head.rotation.z, tZ, 0.045);
     }
     // 颈部动作偏移（低头/抬头/转头时脖子自然跟随，独立平滑写入；避免与头部叠加超限）
     if (B.neck && App.motionOffsets && App.motionOffsets.neck) {
@@ -1880,15 +1942,18 @@ export default (function init(App: AppKernel) {
     const walkHipForward = walkProgress > 0 ? Math.cos(walkCyclePhase) * 0.040 * sf : 0;
     if (B.hips) {
       let hy = micro(t, 0.35, 0.12, 0.35) * 0.01 + walkHipSway;
-      B.hips.rotation.y = App.lerp(B.hips.rotation.y, hy, 0.06);
+      const moHips = App.motionOffsets && App.motionOffsets.hips;
+      const mvHip = (axis: string) => (moHips && typeof moHips[axis] === 'number' ? moHips[axis] : 0);
+      B.hips.rotation.y = App.lerp(B.hips.rotation.y, hy + mvHip('y'), 0.06);
       // 髋部侧移（重心左右转移）
       if (B.hips.position) {
         let hx = walkProgress > 0 ? Math.cos(walkCyclePhase) * 0.025 * sf : 0;
         B.hips.position.x = App.lerp(B.hips.position.x || 0, hx, 0.06);
       }
       let hz = walkHipForward + breathWave(t) * 0.004;
-      // 髋部 rotation.x = 前后倾斜
-      B.hips.rotation.x = App.lerp(B.hips.rotation.x || 0, hz, 0.06);
+      // 髋部 rotation.x = 前后倾斜；rotation.z 必须每帧无条件写，否则侧倾会永久残留
+      B.hips.rotation.x = App.lerp(B.hips.rotation.x || 0, hz + mvHip('x'), 0.06);
+      B.hips.rotation.z = App.lerp(B.hips.rotation.z || 0, mvHip('z'), 0.06);
     }
 
     // --- 行走时躯干轻微反旋（平衡步态） ---
@@ -1978,50 +2043,41 @@ export default (function init(App: AppKernel) {
       const isCloseHold = (App.blinkType === 'closeHold');
       // 眨眼抑制（惊讶瞪大眼/含情注视时暂停普通眨眼），挤眼类不受影响
       const blinkBlocked = !!(App.blinkSuppressed && App.blinkSuppressed()) && !isWink && !isCloseHold;
-      if (!blinkBlocked && (isWink || isCloseHold || App.blinkTimer > App.nextBlinkAt)) {
-        const duration = App.blinkDuration;
-        let elapsed = App.blinkPhase * duration;
-        // 如果是挤眼/全闭眼首次触发，重置计时
-        if ((isWink || isCloseHold) && App.blinkPhase === 0) {
-          App.blinkTimer = App.nextBlinkAt; // 对齐普通眨眼计时，防止立即又触发普通眨眼
+      if (blinkBlocked) {
+        // 抑制在眨眼途中生效时 VRM 会保留上一帧的闭合值，眼睑就停在半闭——看着像卡住。
+        // 主动松开并重置节奏，下一轮从全睁状态重新开始。
+        if (App.blinkPhase > 0) {
+          App.blinkPhase = 0;
+          App.blinkTimer = 0;
+          App.scheduleNextBlink();
+          App.nextBlinkAt = 1.5 + Math.random() * 3;
+          if (App.exprNames.blink) exp.setValue(App.exprNames.blink, 0);
+          if (App.exprNames.blinkLeft) exp.setValue(App.exprNames.blinkLeft, 0);
+          if (App.exprNames.blinkRight) exp.setValue(App.exprNames.blinkRight, 0);
         }
-        elapsed += dt;
+      } else if (isWink || isCloseHold || App.blinkTimer > App.nextBlinkAt) {
+        const duration = Math.max(0.05, App.blinkDuration);
+        const elapsed = App.blinkPhase * duration + dt;
         App.blinkPhase = Math.min(1, elapsed / duration);
         const p = App.blinkPhase;
+        const s = App.blinkShape(p);
 
-        if (App.blinkType === 'double') {
-          // 双连眨：闭→开→闭→开，两段完整的余弦波
-          const t = p * 2; // 映射到 0~2
-          let s = 0;
-          if (t < 1) s = Math.abs(Math.cos(t * Math.PI)); // 第一段：0→闭→开
-          else if (t < 2) s = Math.abs(Math.cos((t - 0.15) * Math.PI)); // 第二段：稍延迟再闭→开
-          s = Math.max(0, Math.min(1, s));
-          if (App.exprNames.blink) exp.setValue(App.exprNames.blink, s);
-        } else if (App.blinkType === 'winkLeft') {
-          // 左眼挤眼：仅左眼闭合，右眼保持睁开
-          const s = Math.abs(Math.cos(p * Math.PI));
+        if (App.blinkType === 'winkLeft') {
           if (App.exprNames.blinkLeft) exp.setValue(App.exprNames.blinkLeft, s);
           else if (App.exprNames.blink) exp.setValue(App.exprNames.blink, s);
         } else if (App.blinkType === 'winkRight') {
-          // 右眼挤眼
-          const s = Math.abs(Math.cos(p * Math.PI));
           if (App.exprNames.blinkRight) exp.setValue(App.exprNames.blinkRight, s);
           else if (App.exprNames.blink) exp.setValue(App.exprNames.blink, s);
+        } else if (App.exprNames.blink) {
+          exp.setValue(App.exprNames.blink, s);
         } else {
-          // normal / slow / closeHold: 统一的单次睁闭
-          const s = Math.abs(Math.cos(p * Math.PI));
-          if (App.exprNames.blink) {
-            exp.setValue(App.exprNames.blink, s);
-          } else {
-            // 回退：分别驱动左眼/右眼
-            if (App.exprNames.blinkLeft) exp.setValue(App.exprNames.blinkLeft, s);
-            if (App.exprNames.blinkRight) exp.setValue(App.exprNames.blinkRight, s);
-          }
+          // 回退：分别驱动左眼/右眼
+          if (App.exprNames.blinkLeft) exp.setValue(App.exprNames.blinkLeft, s);
+          if (App.exprNames.blinkRight) exp.setValue(App.exprNames.blinkRight, s);
         }
 
-        // 眨眼结束
+        // 眨眼结束（曲线端点已是 0，这里是兜底清零，不会产生突跳）
         if (p >= 1) {
-          // 清除所有眼睛表达式
           if (App.exprNames.blink) exp.setValue(App.exprNames.blink, 0);
           if (App.exprNames.blinkLeft) exp.setValue(App.exprNames.blinkLeft, 0);
           if (App.exprNames.blinkRight) exp.setValue(App.exprNames.blinkRight, 0);
@@ -2046,15 +2102,22 @@ export default (function init(App: AppKernel) {
     App.updateDanceAction(dt);
     // 表情动作引擎：在姿态/行走/跳舞之上叠加微动作偏移（转头/低头/弯腰/挥手/耸肩等）
     if (App.motionOffsets) {
+      if (!App._motionApplied) App._motionApplied = {};
       for (const bn in App.motionOffsets) {
         const b = B[bn];
         const off = App.motionOffsets[bn];
         if (!b || !off) continue;
-        // head/neck 已在头部段处理（并入钳制通道 + 平滑写入），跳过避免二次叠加
-        if (bn === 'head' || bn === 'neck') continue;
-        if (off.x) b.rotation.x += off.x;
-        if (off.y) b.rotation.y += off.y;
-        if (off.z) b.rotation.z += off.z;
+        // head/neck/spine/chest/upperChest/hips 已并入各自的 lerp 通道，跳过避免二次叠加
+        if (bn === 'head' || bn === 'neck' || bn === 'spine' || bn === 'chest' || bn === 'upperChest' || bn === 'hips') continue;
+        // 差值应用：这些通道没有每帧基准写入，直接 += 会在动作结束后永久残留（歪着回不来）
+        const prev = App._motionApplied[bn] || (App._motionApplied[bn] = { x: 0, y: 0, z: 0 });
+        const nx = off.x || 0;
+        const ny = off.y || 0;
+        const nz = off.z || 0;
+        b.rotation.x += nx - prev.x;
+        b.rotation.y += ny - prev.y;
+        b.rotation.z += nz - prev.z;
+        prev.x = nx; prev.y = ny; prev.z = nz;
       }
     }
     if (App.modelType === 'vrm' && App.vrm) {

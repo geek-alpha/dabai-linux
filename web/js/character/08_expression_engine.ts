@@ -75,7 +75,18 @@ export default (function init(App: AppKernel) {
     think_glance: { dur: 2.0, head: { x: -0.12, y: 0.04 }, gaze: 'u', rightUpperArm: { x: 0.10 }, emotion: 'thoughtful', hold: 0.4 },
     shy_look_down: { dur: 1.6, head: { x: 0.14, y: -0.07 }, gaze: 'shy', emotion: 'shy', hold: 0.3 },
     love_gaze: { dur: 1.8, head: { z: 0.06, x: -0.06 }, gaze: 'cam', emotion: 'love', suppressBlink: 0.6, hold: 0.4 },
-    playful_wink: { dur: 1.2, head: { z: 0.10, y: -0.08 }, gaze: 'cam', emotion: 'playful', wink: 0.5, hold: 0.25 }
+    playful_wink: { dur: 1.2, head: { z: 0.10, y: -0.08 }, gaze: 'cam', emotion: 'playful', wink: 0.5, hold: 0.25 },
+    // 被叫名字的回应：歪头看你一眼，再晃一下头。
+    // 只用 z（歪头）：这个模型是球头圆身、眼睛是朝前的两个黑点，pitch（head.x）
+    // 球对称、眼点只上移几像素，屏幕上读不出来；y（转头）在这个 rig 上超过 0.15
+    // 就转成侧脸（实测 head.y 0.26 只剩一只眼可见）。z 让眼点连线倾斜 + 剪影歪斜，
+    // 是唯一既能一眼看见、又不像失控的通道。
+    // 幅度实测：head.z 0.38rad≈22° 观感最合适（截图/录帧对比过 0.26/0.32/0.35），
+    // spine/chest 跟一点点即可，多了像摔倒——身体歪比头歪显眼得多，容易过头。
+    wake_look_up: { dur: 0.45, head: { z: 0.38 }, neck: { z: 0.08 }, chest: { z: 0.05 }, gaze: 'cam', emotion: 'happy', hold: 0.2 },
+    // 唤醒回应：短歪一下头就回正。amp 必须落在 07 的 head.z 硬钳制（±0.12）以内，
+    // 写 0.42 会被削到 1/3 而时长不变——观感就是「幅度很小却拖很久」。
+    wake_tilt: { dur: 0.3, head: { z: { amp: 0.11, loops: 1 } }, chest: { z: { amp: 0.02, loops: 1 } }, gaze: 'cam', emotion: 'happy' }
   } as Record<string, MotionDef>;
 
   // 空闲时随机触发的"微小动作池"（低优先级，不加情绪，避免打扰）
@@ -537,5 +548,33 @@ export default (function init(App: AppKernel) {
   };
   App.motionName = function motionName() {
     return App._motionName || '';
+  };
+
+  // 手动触发动作（调参/排查用）：window.__dabaiMotion('wake_tilt')
+  // 动作效果没法靠读代码断言，得有个能复现的入口去量
+  (window as any).__dabaiMotion = function (name: string | string[], opts?: any) {
+    const seq = Array.isArray(name) ? name : [name];
+    App.playMotionSequence(seq, Object.assign({ priority: 'user', keepExpr: true }, opts || {}));
+    return { playing: App._motionName, active: App._motionActive };
+  };
+  // 姿态快照：动作/姿态问题只能靠量，读代码断言不了「有没有回正」
+  (window as any).__dabaiPose = function __dabaiPose() {
+    const R = (a: any) => (a ? [+a.x.toFixed(3), +a.y.toFixed(3), +a.z.toFixed(3)] : null);
+    const off: Record<string, any> = {};
+    for (const bn in (App.motionOffsets || {})) off[bn] = R((App.motionOffsets as any)[bn]);
+    const bones: Record<string, any> = {};
+    const names = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head', 'leftUpperArm', 'rightUpperArm'];
+    for (const bn of names) {
+      try {
+        const n = App.vrm && App.vrm.humanoid.getNormalizedBoneNode(bn as any);
+        if (n) bones[bn] = R(n.rotation);
+      } catch (e) { /* 无该骨 */ }
+    }
+    return {
+      state: App.currentState, action: App.currentAction && App.currentAction.type,
+      motion: App._motionName, motionActive: App._motionActive,
+      keepExpr: App._motionKeepExpr, emotion: App.emotionOverlay && App.emotionOverlay.emotion,
+      offsets: off, bones
+    };
   };
 });

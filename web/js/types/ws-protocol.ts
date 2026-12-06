@@ -140,7 +140,8 @@ export type ServerMessage =
   | UsageMessage
   | InterruptedMessage
   | { type: 'tool_call_start'; tool_name?: string; tool_desc?: string; arguments?: any }
-  | { type: 'tool_call_result'; tool_name?: string; result?: any; success?: boolean }
+  | { type: 'tool_call_result'; tool_name?: string; result?: any; success?: boolean;
+      result_id?: string; result_chars?: number }
   | { type: 'tool_call_progress'; tool_name?: string; elapsed?: number; message?: string }
   | { type: 'codex_start' | 'codex_log' | 'codex_progress' | 'codex_done' | 'codex_error' | 'codex_timeout' | 'codex_terminated' | 'codex_msg'; [k: string]: any }
   | { type: 'session_list'; sessions?: SessionSummary[]; query?: string }
@@ -181,7 +182,9 @@ export interface RlSyncPayload {
 
 /** 客户端 → 服务端消息全集 */
 export type ClientMessage =
-  | { type: 'set_user'; user_id: string }
+  | { type: 'set_user'; user_id: string;
+      /** 设备槽 id（见 core/uid.ts resolveDeviceId）：服务端拿去分执行槽 */
+      device_id?: string }
   | { type: 'set_avatar'; name: string }
   | { type: 'set_background'; name: string }
   | { type: 'ping' }

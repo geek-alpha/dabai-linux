@@ -42,6 +42,8 @@ _EMAIL_RE = re.compile(
 _EMAIL_MAX = 254        # RFC 5321 总长上限
 _EMAIL_LOCAL_MAX = 64   # 本地部分上限：它才是撞库爆破面，不靠总长间接卡
 _MIN_PWD = 6
+# 设备标识（手机/电脑/平板各一个）：只允许无点号的短 token，见 normalize_device
+_DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 # 角色：admin 完整权限；user 只能在 data/sandboxes/<uid>/ 里读写和跑命令（见 sandbox.py）
 ROLE_ADMIN = "admin"
@@ -466,34 +468,53 @@ def _token_ver(u: dict) -> int:
         return 0
 
 
-def make_token(uid: str, ttl: int = TOKEN_TTL) -> str:
-    """签发会话 token：`uid.<口令版本>.<过期秒>.<hmac>`。
+def normalize_device(dev: str) -> str:
+    """规范化设备标识：只收 `[A-Za-z0-9_-]{1,32}`，其余一律当空（旧行为）。
+
+    点号绝对不能进设备标识 —— token 按点分段，一个点就能把签名解析骗成别的形态。
+    """
+    d = str(dev or "").strip()
+    return d if _DEVICE_RE.match(d) else ""
+
+
+def make_token(uid: str, ttl: int = TOKEN_TTL, device: str = "") -> str:
+    """签发会话 token：`uid.<口令版本>.<过期秒>[.<设备id>].<hmac>`。
+
+    带设备 id 时手机和电脑各拿一个不同的 token，服务端才能分清「这两个请求来自
+    两个端」——否则同一账号两端拿到的是字节级相同的凭证，无法并行、也无法单端踢下线。
+    不带设备 id 时退回 4 段老形态，局域网/脚本调用方行为不变。
 
     版本号取签发现刻账号的值。代价是签发时读一次用户表 —— 登录路径本来就读过，
     而 verify_token 每个请求都要查用户，那一次读是省不掉的。
     """
     u = _load_users()["users"].get(str(uid or "")) or {}
     exp = int(time.time()) + int(ttl)
-    body = f"{uid}.{_token_ver(u)}.{exp}"
+    dev = normalize_device(device)
+    body = f"{uid}.{_token_ver(u)}.{exp}" + (f".{dev}" if dev else "")
     sig = hmac.new(_SECRET, body.encode(), hashlib.sha256).hexdigest()[:32]
     return f"{body}.{sig}"
 
 
-def verify_token(token: str) -> Optional[str]:
-    """有效则返回 uid，否则 None（不抛异常：中间件每个请求都要调）。
+def verify_token_ex(token: str) -> Optional[tuple[str, str]]:
+    """有效则返回 (uid, 设备id)，否则 None。设备 id 为空串 = 老凭证/未分设备。
 
-    两种形态都认：4 段带口令版本号（当前），3 段是加版本号之前签发的 —— 那种按版本 0
-    处理，所以「改过密码的老账号」手里的旧 token 会立刻失效，而没改过密码的人不掉线。
+    三种形态都认：5 段带设备 id（当前）、4 段带口令版本号、3 段是最早的形态。
+    老形态按版本 0 处理，所以「改过密码的老账号」手里的旧 token 会立刻失效，
+    而没改过密码的人不掉线 —— 加设备维度不该让任何人重登。
     """
     if not token or not isinstance(token, str):
         return None
     parts = token.split(".")
+    dev = ""
     if len(parts) == 3:  # 老形态：签名覆盖的只有 uid.exp，版本按 0 算
         uid, ver_s, exp_s = parts[0], "0", parts[1]
         body = f"{uid}.{exp_s}"
     elif len(parts) == 4:
         uid, ver_s, exp_s = parts[0], parts[1], parts[2]
         body = f"{uid}.{ver_s}.{exp_s}"
+    elif len(parts) == 5:
+        uid, ver_s, exp_s, dev = parts[0], parts[1], parts[2], parts[3]
+        body = f"{uid}.{ver_s}.{exp_s}.{dev}"  # 验签永远用原文，规范化只作用于返回值
     else:
         return None
     expect = hmac.new(_SECRET, body.encode(), hashlib.sha256).hexdigest()[:32]
@@ -508,4 +529,10 @@ def verify_token(token: str) -> Optional[str]:
     u = _load_users()["users"].get(uid)
     if not u or _token_ver(u) != ver:
         return None
-    return uid
+    return uid, dev
+
+
+def verify_token(token: str) -> Optional[str]:
+    """有效则返回 uid，否则 None（不抛异常：中间件每个请求都要调）。"""
+    got = verify_token_ex(token)
+    return got[0] if got else None

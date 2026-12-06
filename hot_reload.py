@@ -46,6 +46,10 @@ EXT_COALESCE_WINDOW = 2.0      # 技能/插件热重载的合并窗口（秒）
 EXT_COALESCE_MAX = 30.0        # 技能/插件热重载收集硬上限（秒）
 TURN_END_GRACE = 30.0          # 对话轮结束后仍视为「忙」的宽限期（秒）：覆盖收尾/落库窗口
 _last_turn_active_ts = 0.0     # 最近一次观测到「有活跃对话轮」的时间戳（进程启动为 0 = 空闲）
+# 推迟日志的节流间隔：同一批核心改动只在首次推迟时打一条，之后每 60 秒最多一条。
+# 实测（2026-11-24）：一次长对话轮里改 agent.py，RESTART_DEFER_INTERVAL=5s 让同一条
+# 「延迟重启」提示刷了上百条，读日志的人只会得出「它卡死了」。提示本身是对的，刷屏是错的。
+DEFER_LOG_INTERVAL = 60.0
 
 
 # ---------- 扫描快照 ----------
@@ -234,6 +238,8 @@ def _watch_loop(on_ext_reload: Optional[Callable[[], None]]) -> None:
                 last_change = time.time()
                 collect_start = time.time()
                 deadline = time.time() + RESTART_DEFER_MAX
+                defer_first = 0.0      # 首次因忙碌被推迟的时刻（0 = 还没推迟过）
+                last_defer_log = 0.0   # 上次打印推迟日志的时刻（节流用）
                 while True:
                     time.sleep(POLL_INTERVAL)
                     core_new2 = _snapshot(_scan_core())
@@ -246,19 +252,29 @@ def _watch_loop(on_ext_reload: Optional[Callable[[], None]]) -> None:
                     # 进程内子智能体在执行 → 继续等待（它们无跨重启恢复能力）；
                     # 角色对话轮/工具调用不再等待（断点续跑兜底）
                     if _busy_work_running() and time.time() < deadline:
-                        logger.info(
-                            "检测到核心代码变化（%s），但有子智能体执行中，延迟重启…",
-                            ", ".join(sorted(p.name for p in changed_paths)),
-                        )
+                        defer_first = defer_first or time.time()
+                        if time.time() - last_defer_log >= DEFER_LOG_INTERVAL:
+                            last_defer_log = time.time()
+                            logger.info(
+                                "核心代码变化（%s）待生效：有子智能体在执行，等它跑完再重启"
+                                "（已等 %d 秒，下次提示最多 60 秒后）",
+                                ", ".join(sorted(p.name for p in changed_paths)),
+                                int(time.time() - defer_first),
+                            )
                         time.sleep(RESTART_DEFER_INTERVAL)
                         continue
                     # AI 自身对话轮（工具执行中改了自己的代码）也不立即重启：
                     # 等本轮跑完再重启，避免『已连接到 AI』式中断执行链路
                     if _active_turns_running() and time.time() < deadline:
-                        logger.info(
-                            "检测到核心代码变化（%s），但 AI 对话轮执行中，延迟重启…",
-                            ", ".join(sorted(p.name for p in changed_paths)),
-                        )
+                        defer_first = defer_first or time.time()
+                        if time.time() - last_defer_log >= DEFER_LOG_INTERVAL:
+                            last_defer_log = time.time()
+                            logger.info(
+                                "核心代码变化（%s）待生效：本轮对话收尾后自动重启"
+                                "（已等 %d 秒；刷屏已按 60 秒节流，不是卡死）",
+                                ", ".join(sorted(p.name for p in changed_paths)),
+                                int(time.time() - defer_first),
+                            )
                         time.sleep(RESTART_DEFER_INTERVAL)
                         continue
                     if (time.time() - last_change >= COALESCE_WINDOW

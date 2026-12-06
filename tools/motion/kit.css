@@ -1,0 +1,167 @@
+/* 品牌 kit：场景共用的变量、版式与时间轴工具。
+   尺寸一律用 vw/vh，同一份场景换 1080p/4K 都不用改。
+   复用方式：新场景 link 这份文件、套下面的类，动画只写 animation-delay。 */
+
+:root {
+  --ink: #0b0d10;
+  --paper: #f7f8fa;
+  --muted: rgba(247, 248, 250, 0.62);
+  --dim: rgba(247, 248, 250, 0.38);
+  --line: rgba(247, 248, 250, 0.16);
+  --accent: #4f8cff;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --font: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--ink);
+  color: var(--paper);
+  font-family: var(--font);
+}
+
+/* ---------- 舞台 ---------- */
+
+.stage {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  isolation: isolate;
+}
+
+.stack {
+  position: relative;
+  z-index: 3;
+  width: min(78vw, 1500px);
+  display: grid;
+  gap: 2.2vh;
+  justify-items: start;
+}
+
+/* ---------- 背景层 ---------- */
+
+.grid {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background-image:
+    linear-gradient(to right, var(--line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--line) 1px, transparent 1px);
+  background-size: 4vw 4vw;
+  -webkit-mask-image: radial-gradient(ellipse 78% 72% at 50% 46%, #000 30%, transparent 100%);
+  mask-image: radial-gradient(ellipse 78% 72% at 50% 46%, #000 30%, transparent 100%);
+}
+
+.glow {
+  position: absolute;
+  z-index: 2;
+  width: 62vw;
+  height: 62vw;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(79, 140, 255, 0.28) 0%, rgba(79, 140, 255, 0.06) 45%, transparent 68%);
+  filter: blur(2px);
+  pointer-events: none;
+}
+
+/* ---------- 文字 ---------- */
+
+.kicker {
+  font-family: var(--mono);
+  font-size: 1.05vw;
+  letter-spacing: 0.42em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.title {
+  margin: 0;
+  font-size: 7.6vw;
+  line-height: 1.04;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.sub {
+  margin: 0;
+  font-size: 1.72vw;
+  line-height: 1.6;
+  color: var(--muted);
+  max-width: 46em;
+}
+
+.rule {
+  width: 100%;
+  height: 1px;
+  background: linear-gradient(to right, var(--paper) 0%, var(--line) 62%, transparent 100%);
+  transform-origin: left center;
+}
+
+.footer {
+  position: absolute;
+  z-index: 3;
+  left: 6vw;
+  right: 6vw;
+  bottom: 5.2vh;
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--mono);
+  font-size: 0.92vw;
+  letter-spacing: 0.28em;
+  color: var(--dim);
+}
+
+/* ---------- 小件 ---------- */
+
+.chips { display: flex; gap: 0.9vw; margin-top: 1.2vh; }
+
+.chip {
+  padding: 0.62vh 1.15vw;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 0.98vw;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  background: rgba(247, 248, 250, 0.03);
+}
+
+.accent { color: var(--accent); }
+
+/* ---------- 时间轴工具 ----------
+   只给关键帧，时长与延迟由场景用 animation-* 覆盖。
+   例：<h1 class="title anim-rise" style="animation-delay:.7s"> */
+
+@keyframes rise {
+  from { opacity: 0; transform: translate3d(0, 3.2vh, 0); }
+  to   { opacity: 1; transform: none; }
+}
+
+@keyframes fadein {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+@keyframes sweep {
+  from { opacity: 0; transform: scaleX(0); }
+  to   { opacity: 1; transform: scaleX(1); }
+}
+
+@keyframes zoom {
+  from { opacity: 0; transform: scale(1.07); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+.anim-rise { animation: rise 1.1s var(--ease-out) both; }
+.anim-fade { animation: fadein 0.9s var(--ease-in-out) both; }
+.anim-sweep { animation: sweep 1.0s var(--ease-out) both; }
+.anim-zoom { animation: zoom 1.4s var(--ease-out) both; }

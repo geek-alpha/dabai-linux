@@ -14,7 +14,8 @@
 这边是任务级（这次交付怎么算完成），粒度不同、两层都要有。
 
 三条硬约束：
-1. 每轮注入只有 header_digest()，硬上限 300 字符；细节一律 task_read 按需拉；
+1. 每轮注入只有 header_digest()，硬上限 300 字符；保留真实意图、首条待验收
+   判据与关键不变量，细节一律 task_read 按需拉；
 2. 写盘原子（.tmp + os.replace），任何异常降级为 None，绝不弄挂主路径；
 3. 验收判据没证据就不许关单——task_close 是第一道质量闸门。
 """
@@ -35,6 +36,7 @@ _MARK = {'pending': '○', 'in_progress': '◐', 'completed': '●'}
 DIGEST_CAP = 300
 MAX_STEPS = 30
 MAX_ACCEPTANCE = 12
+MAX_CONSTRAINTS = 12
 LOG_KEEP = 200
 HEADLINE_CAP = 60
 
@@ -178,6 +180,21 @@ def current_task():
 def _clip(text, cap: int = HEADLINE_CAP) -> str:
     s = ' '.join(str(text or '').split())
     return s if len(s) <= cap else s[:cap - 1] + '…'
+
+
+def _norm_list(raw, cap: int = MAX_CONSTRAINTS) -> list:
+    """字符串/数组归一化为去重短列表；存的是需要每轮记住的约束，不是执行日志。"""
+    if raw is None:
+        return []
+    vals = raw if isinstance(raw, (list, tuple)) else [raw]
+    out = []
+    for item in vals:
+        text = ' '.join(str(item or '').split())
+        if text and text not in out:
+            out.append(text[:300])
+        if len(out) >= cap:
+            break
+    return out
 
 
 def _norm_acceptance(raw) -> tuple:
@@ -365,6 +382,13 @@ def header_digest(cap: int = DIGEST_CAP) -> str:
             bits.append('待续：' + _clip(task.get('hold_reason'), 20))
         if a_total:
             bits.append(f"验收取证 {a_ok}/{a_total}")
+            unmet = next((a for a in (task.get('acceptance') or [])
+                          if not a.get('evidence')), None)
+            if unmet:
+                bits.append('待验收：' + _clip(unmet.get('text'), 30))
+        constraints = task.get('constraints') or []
+        if constraints:
+            bits.append('须保留：' + _clip(constraints[0], 24))
         # 多步任务却没有可直接执行的验收命令 = 收尾时只能靠「我觉得做完了」。
         # 每轮用 4 个字提醒一次，比在系统提示词里再写一条长规则便宜得多。
         if len(steps) >= 3 and not task.get('verify'):
@@ -497,12 +521,16 @@ def _do_open(args) -> str:
     # 都是自由文本，不做结构校验——它们是给人/子智能体读的约定，不是可执行配置。
     verify = str(args.get('verify') or '').strip()[:600]
     layout = str(args.get('layout') or '').strip()[:1200]
+    intent = str(args.get('intent') or '').strip()[:1000]
+    constraints = _norm_list(args.get('constraints'))
+    risks = _norm_list(args.get('risks'))
     tid = 't' + uuid.uuid4().hex[:6]
     now = time.time()
     task = {
         'id': tid, 'title': title, 'goal': goal,
         'acceptance': acc, 'steps': steps,
         'verify': verify, 'layout': layout,
+        'intent': intent, 'constraints': constraints, 'risks': risks,
         'project_id': _current_pid(),
         'status': 'open',
         'created_at': now, 'updated_at': now,
@@ -530,6 +558,12 @@ def _do_open(args) -> str:
     elif len(steps) >= 3:
         lines.append('还没写目录/接口约定（layout）：项目一拆模块，各写各的必然对不上——'
                      '开工前先把目录结构与关键接口签名写清楚。')
+    if intent:
+        lines.append('真实意图：' + _clip(intent, 120))
+    if constraints:
+        lines.append('必须保留：' + '；'.join(_clip(x, 60) for x in constraints[:4]))
+    if risks:
+        lines.append('关键影响面：' + '；'.join(_clip(x, 60) for x in risks[:4]))
     return '\n'.join(lines) + '\n\n' + header_digest().strip()
 
 
@@ -563,6 +597,15 @@ def _do_step(args) -> str:
         if 'layout' in args:
             task['layout'] = str(args.get('layout') or '').strip()[:1200]
             notes.append('目录/接口约定已更新' if task['layout'] else '目录/接口约定已清空')
+        if 'intent' in args:
+            task['intent'] = str(args.get('intent') or '').strip()[:1000]
+            notes.append('真实意图已更新' if task['intent'] else '真实意图已清空')
+        if 'constraints' in args:
+            task['constraints'] = _norm_list(args.get('constraints'))
+            notes.append(f'约束 {len(task["constraints"])} 条已更新')
+        if 'risks' in args:
+            task['risks'] = _norm_list(args.get('risks'))
+            notes.append(f'关键影响面 {len(task["risks"])} 条已更新')
 
         # ② 改某一步的状态与证据
         status = str(args.get('status') or '').strip()
@@ -633,7 +676,8 @@ def _do_step(args) -> str:
             return ('task_step 什么都没改。给 index+status 推进步骤、'
                     'accept+evidence 给判据取证、question 记未决、note 写日志——至少给一样。')
         # 真推进了就把「为什么停下」清掉：它属于上一段停滞，不该一直挂在摘要里。
-        if args.get('steps') or status or acc_i:
+        if (args.get('steps') or status or acc_i or 'intent' in args
+                or 'constraints' in args or 'risks' in args):
             task.pop('hold_reason', None)
             task.pop('held_at', None)
         _save(task)
@@ -659,6 +703,12 @@ def _do_read(args) -> str:
         pct, s_done, s_total, a_ok, a_total = _pct(task)
         lines = [f'任务 {task["id"]} · {task["title"]} · {pct}% · {task.get("status")}',
                  f'目标：{task.get("goal")}']
+        if task.get('intent'):
+            lines.append('真实意图：' + task['intent'])
+        if task.get('constraints'):
+            lines.append('必须保留：' + '；'.join(task['constraints'][:6]))
+        if task.get('risks'):
+            lines.append('关键影响面：' + '；'.join(task['risks'][:6]))
         if task.get('steps'):
             lines.append('步骤：')
             lines += [f'  {i}. {_MARK[s["status"]]} {s["step"]}'

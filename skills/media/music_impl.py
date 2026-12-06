@@ -42,7 +42,7 @@ def play_music(args: dict) -> str:
     if isinstance(picked, str):
         return picked
     try:
-        url = music_lib.resolve(picked['source'], picked['id'])
+        url, picked = music_lib.resolve_with_fallback(picked)
     except Exception as e:
         return f'解析播放链接失败：{e.__class__.__name__}: {e}'
     if not url:

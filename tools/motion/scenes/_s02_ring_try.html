@@ -1,0 +1,184 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":5,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<script src="../lib/glsl.js"></script>
+<script src="../lib/engine.js"></script>
+<script>
+// 镜头 02 / REVELATION —— 机位向后拉，一颗球退成远景，露出包裹它的巨大星环。
+// 01 推近、02 拉远，节奏上是一呼一吸；靠"距离变化"制造尺度震撼，
+// 比让球越来越亮有效得多（那是 V1 的死路）。
+window.SCENE = {
+  frag: `
+float easeInOut(float x){ return x*x*(3.0-2.0*x); }
+
+float coreSDF(vec3 p, float t){
+  vec3 q = p * vec3(1.0, 1.07, 0.96);
+  float d = length(q) - 0.66;
+  d += 0.086 * snoise3(p * 2.6 + vec3(0.0, t * 0.24, t * 0.10));
+  d += 0.024 * snoise3(p * 8.6 - vec3(t * 0.46, 0.0, 0.0));
+  return d;
+}
+
+float map(vec3 p, float t){ return coreSDF(p, t); }
+
+float crackMask(vec3 p, float t, float heat){
+  float n1 = fbm3(p * 6.4 + vec3(0.0, t * 0.18, 0.0), 4);
+  float n2 = fbm3(p * 14.5 - vec3(t * 0.10, 0.0, 0.0), 3);
+  float e1 = mix(22.0, 15.0, heat);
+  float e2 = mix(32.0, 23.0, heat);
+  float r1 = pow(clamp(1.0 - abs(n1 * 2.0 - 1.0), 0.0, 1.0), e1);
+  float r2 = pow(clamp(1.0 - abs(n2 * 2.0 - 1.0), 0.0, 1.0), e2);
+  return clamp(r1 * 1.15 + r2 * 0.60, 0.0, 1.0);
+}
+
+// 三层不同尺度的噪声混合：两层会留下巨大的"面具"状暗块，三层才散得开
+float intactShell(vec3 p, float heat){
+  float n1 = fbm3(p * 1.30 + vec3(11.3, 7.1, 3.7), 3);
+  float n2 = fbm3(p * 2.10 + vec3(3.3, 9.7, 1.1), 3);
+  float n3 = fbm3(p * 3.90 + vec3(7.7, 2.2, 5.5), 3);
+  float n = n1 * 0.54 + n2 * 0.31 + n3 * 0.15;
+  float thr = mix(0.50, 0.42, heat);
+  return smoothstep(thr, thr + 0.24, n);
+}
+
+// 环带：硬边比高斯对——高斯在视线方向累积后只剩一团绑糊的云，
+// 真正行星环的特征是“锐利的内外边缘 + 中间有缝”
+float ringBand(float r, float inner, float outer, float soft){
+  return smoothstep(inner, inner + soft, r) * (1.0 - smoothstep(outer - soft, outer, r));
+}
+
+float density(vec3 p, float t){
+  float r = length(p.xz);
+  float band = ringBand(r, 2.55, 3.20, 0.06) * 1.00
+             + ringBand(r, 3.55, 4.35, 0.08) * 0.62
+             + ringBand(r, 4.95, 6.10, 0.10) * 0.38;
+  // 厚度系数：太薄时射线雅不进 y≈0 那层（环直接隐形），太厚就摊成雾。3 附近最佳
+  float h = exp(-pow(p.y * 2.40, 2.0));
+  float grit = noise3(p * 9.0 + vec3(t * 0.05, 0.0, 0.0));
+  float n = warpedFbm(p * 0.90 + vec3(0.0, t * 0.030, 0.0), 3, 1.40);
+  return band * h * (0.45 + 0.55 * grit) * pow(clamp(n, 0.0, 1.0), 1.6) * 3.4;
+}
+
+vec3 coreNormal(vec3 p, float t){
+  vec2 e = vec2(0.0012, 0.0);
+  return normalize(vec3(
+    map(p + e.xyy, t) - map(p - e.xyy, t),
+    map(p + e.yxy, t) - map(p - e.yxy, t),
+    map(p + e.yyx, t) - map(p - e.yyx, t)));
+}
+
+vec3 shadeCore(vec3 p, vec3 n, vec3 rd, float t, float heat){
+  vec3 dn = vec3(snoise3(p * 21.0), snoise3(p * 21.0 + 17.3), snoise3(p * 21.0 + 41.7));
+  n = normalize(n + dn * 0.14);
+
+  vec3 rock = vec3(0.0015, 0.0010, 0.0009);
+  vec3 lava = kelvin(mix(1660.0, 1860.0, heat)) * mix(3.0, 3.2, heat);
+
+  float crack = crackMask(p, t, heat);
+  float intact = intactShell(p, heat);
+
+  vec3 col = rock;
+  col += lava * crack * intact;
+  col += kelvin(1300.0) * (0.05 + 0.40 * heat) * intact;
+
+  float rim = pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.5);
+  col += kelvin(7400.0) * rim * 0.06;
+
+  vec3 L = normalize(vec3(-0.5, 0.82, 0.42));
+  col += kelvin(3300.0) * 0.020 * max(dot(n, L), 0.0) * (0.1 + 0.9 * crack);
+  return col;
+}
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.06);
+
+  float prog = clamp(uTime / 5.0, 0.0, 1.0);
+  float e = easeInOut(prog);
+  float heat = smoothstep(0.3, 4.2, uTime);
+
+  float roll = 0.018 * (e - 0.5) + 0.008 * sin(uTime * 0.38);
+  uv = rot2(roll) * uv;
+
+  // 斜向拉远 + 目标点落到环平面上。目标点留在球心的话，“看向球心” 的射线
+  // y/r 比值恒定，不管把盘弄多厚都只会得到一片均匀的雾（已用诊断场证实）
+  vec3 ta = mix(vec3(0.0, 0.01, 0.0), vec3(0.0, 0.0, -3.50), e);
+  vec3 ro = vec3(mix(0.0, 0.30, e), mix(0.15, 2.60, e), mix(3.90, 8.50, e));
+  ro.x += 0.055 * snoise3(vec3(0.0, 0.0, uTime * 0.55));
+  ro.y += 0.040 * snoise3(vec3(3.1, 1.0, uTime * 0.44));
+
+  vec3 rd = rayDir(uv, ro, ta, 1.58);
+
+  float jitter = (hash12(fc + fract(uTime) * 91.7) - 0.5) * 0.06;
+
+  float td = max(jitter, 0.02);
+  float hit = -1.0;
+  float glow = 0.0;
+  // 只有发射没有吸收，体积渲染就必定摊成均匀的雾——每条射线累积到相近的总量，
+  // 环的边界就没了。按 Beer-Lambert 做衰减，近处才能遮住远处，边缘才锐
+  float trans = 1.0;
+
+  for (int i = 0; i < 150; i++){
+    vec3 p = ro + rd * td;
+    float d = map(p, uTime);
+    if (d < 0.0009 * td){ hit = td; break; }
+    float den = density(p, uTime);
+    // 步长必须封顶：SDF 步进在空旷区一步能跨 6.9 个单位，整个环带被一脚跨过，
+    // 环就永远出不来（这是环隐形了三版的真因，不是衰减也不是吸收）
+    float stepLen = clamp(d * 0.86, 0.008, 0.30);
+    float falloff = 1.0 / (1.0 + 0.10 * td * td);
+    glow += den * trans * falloff * 0.030;
+    trans *= exp(-den * 0.55 * stepLen * 30.0);
+    if (trans < 0.01) break;
+    td += stepLen;
+    if (td > 24.0) break;
+  }
+
+  vec3 col = vec3(0.0);
+  if (hit > 0.0){
+    vec3 p = ro + rd * hit;
+    col = shadeCore(p, coreNormal(p, uTime), rd, uTime, heat);
+  }
+
+  col += kelvin(2150.0) * glow * 1.15;
+  col += kelvin(7600.0) * 0.008 * exp(-length(uv) * 2.6);
+
+  vec2 sq = floor(fc * 0.55);
+  float star = step(0.99968, hash12(sq + 7.31));
+  col += vec3(0.55, 0.68, 1.0) * star * mix(0.2, 1.0, hash12(sq));
+
+  float pulse = smoothstep(4.40, 4.94, uTime) * (1.0 - smoothstep(4.94, 5.0, uTime));
+  col += kelvin(2600.0) * pulse * 0.45 * pow(clamp(1.0 - length(uv) * 1.5, 0.0, 1.0), 2.0);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.05,
+    bloom: 0.34,
+    ca: 0.0092,
+    vignette: 1.10,
+    grain: 0.014,
+    halation: 0.30,
+    fade: 1.0,
+    threshold: 1.00,
+    knee: 0.28,
+    tint: [1.0, 0.990, 0.975]
+  }
+};
+
+Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

@@ -1074,6 +1074,78 @@ def _ensure_reasoning_echo(messages: list) -> list:
     return out
 
 
+def _sanitize_tool_call_args(messages: list) -> list:
+    """出口兜底：把不可解析的 tool_calls.arguments 换成 "{}"。
+
+    2026-11-29：历史压缩（memory._cap_tool_calls 旧版）把 arguments 硬切出半截 JSON，
+    云端渠道不校验所以一直没暴露，换成本地 llama.cpp 后每次都 5xx
+    （"Failed to parse tool call arguments as JSON ... missing closing quote"），
+    重连 37 次全撞同一堵墙。生产端已修；这里再兜一层，防别的历史来源
+    （断点续跑/DB 恢复/子智能体）把坏形状带进来。
+    """
+    hit = 0
+    for m in messages:
+        if not isinstance(m, dict) or not m.get("tool_calls"):
+            continue
+        for tc in m["tool_calls"]:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            a = fn.get("arguments")
+            if isinstance(a, str):
+                try:
+                    json.loads(a)
+                    continue
+                except Exception:
+                    pass
+            elif isinstance(a, (dict, list)):
+                fn["arguments"] = json.dumps(a, ensure_ascii=False)
+                continue
+            fn["arguments"] = "{}"
+            hit += 1
+    if hit:
+        logger.warning("[LLM] 丢弃 %d 条不可解析的工具调用参数（历史损坏，已替换为 {}）", hit)
+    return messages
+
+
+_SYS_MERGE_LOGGED = 0  # 上一次已告警的 system 消息条数（同条数不再刷屏）
+
+
+def _merge_system_messages(messages: list) -> list:
+    """出口兜底：把所有 role=system 合并成开头一条。
+
+    2026-11-29：本地 llama.cpp 的 Jinja 聊天模板（line 106）用 raise_exception 明确
+    要求「System message must be at the beginning」——只有 messages[0] 允许是 system，
+    之后任何位置再出现 system 就 500。分层打包会吐十几条 system（摘要/记忆/harness/
+    lessons/长期事业/项目档案/任务账本/模式提示/dynamic_status…），于是每轮必炸，
+    客户端还把它当网络波动一直重连。
+    合并不丢信息：这些块本身就是同一份指令集，顺序即优先级，拼接后语义不变；
+    云端渠道（本来接受多条 system）也合法，所以不必按渠道分流。
+    """
+    if not isinstance(messages, list) or len(messages) < 2:
+        return messages
+    sys_parts = [m.get("content") or "" for m in messages
+                 if isinstance(m, dict) and m.get("role") == "system"]
+    if not sys_parts:
+        return messages
+    head_is_sys = isinstance(messages[0], dict) and messages[0].get("role") == "system"
+    if head_is_sys and len(sys_parts) == 1:
+        return messages  # 已经是模板要的标准形状，别白拷一份
+    merged = "\n\n".join(p for p in sys_parts if p)
+    out = [{"role": "system", "content": merged}] if merged else []
+    out.extend(m for m in messages
+               if not (isinstance(m, dict) and m.get("role") == "system"))
+    global _SYS_MERGE_LOGGED
+    if len(sys_parts) != _SYS_MERGE_LOGGED:
+        _SYS_MERGE_LOGGED = len(sys_parts)
+        logger.warning("[LLM] 合并 %d 条 system 消息为开头 1 条（聊天模板只允许 system 在开头）",
+                       len(sys_parts))
+    else:
+        # 每轮都会走到这里：同一条数只在首次提示，避免日志刷屏掩盖真正的报错
+        logger.debug("[LLM] 合并 %d 条 system 消息", len(sys_parts))
+    return out
+
+
 def _tool_max_tokens() -> int:
     """工具调用轮的 LLM 输出上限：写大文件（skill.py 等）需要大输出预算。
 
@@ -1084,7 +1156,7 @@ def _tool_max_tokens() -> int:
         cfg = load_config()
         v = int(cfg.get("tool_max_tokens") or 0)
         if v > 0:
-            return max(512, min(v, 16384))
+            return max(512, v)
         base = int(cfg.get("max_tokens") or 512)
     except Exception:
         base = 512
@@ -1309,27 +1381,41 @@ class _StreamIdleTimeout(TimeoutError):
     """
 
 
-def _stream_idle_timeout() -> float:
+def _stream_idle_timeout(cfg: Optional[dict] = None) -> float:
     """流式块间隔静默上限（settings.json -> agent.stream_idle_timeout，默认 45s）。
 
     卡死发现速度：httpx read timeout 120s → 45s，提早 2.7 倍触发重建。
+    本地推理（llama.cpp / Ollama）解码受显存/CPU 抢占影响，块间隔会明显变长，
+    默认放宽到 300s——否则每 45s 掐一次流，重建请求又会被本地单槽排队，
+    越重试越卡（实测本地 27B 一轮要 2-3 分钟）。
     """
     try:
-        v = float(load_config().get("agent", {}).get("stream_idle_timeout", 45) or 0)
-        return max(5.0, min(v, 600.0))
+        cfg = cfg if isinstance(cfg, dict) else load_config()
+        acfg = cfg.get("agent") or {}
+        v = acfg.get("stream_idle_timeout")
+        if v in (None, ""):
+            v = 300 if is_local_url(str(cfg.get("base_url") or "")) else 45
+        return max(5.0, min(float(v), 600.0))
     except Exception:
         return 45.0
 
 
-def _stream_first_byte_timeout() -> float:
+def _stream_first_byte_timeout(cfg: Optional[dict] = None) -> float:
     """流式首包静默上限（settings.json -> agent.stream_first_byte_timeout，默认 180s）。
 
     宽容慢思考模型（DeepSeek R1 类可 60-100s 才出首 token），比块间隔宽 4 倍，
-    避免把「在思考」误判成「卡死」。
+    避免把「在思考」误判成「卡死」。本地模型要先把整段 prompt（含工具 schema）
+    跑完预填充才吐首 token，几万 token 上下文在 CPU/单卡上三五分钟很正常，
+    因此本地默认给到 900s：宁可慢等，也不要每 180s 掐断重发——重发不会取消
+    服务端正在进行的推理，只会排队叠加，用户端表现为「一直没显示」。
     """
     try:
-        v = float(load_config().get("agent", {}).get("stream_first_byte_timeout", 180) or 0)
-        return max(10.0, min(v, 900.0))
+        cfg = cfg if isinstance(cfg, dict) else load_config()
+        acfg = cfg.get("agent") or {}
+        v = acfg.get("stream_first_byte_timeout")
+        if v in (None, ""):
+            v = 900 if is_local_url(str(cfg.get("base_url") or "")) else 180
+        return max(10.0, min(float(v), 900.0))
     except Exception:
         return 180.0
 
@@ -1357,7 +1443,54 @@ async def _watchdog_stream(stream, *, first_byte_timeout: float, idle_timeout: f
         yield chunk
 
 
-async def _stream_with_retry(stream, create_stream, *, max_retries: int):
+def _stream_heartbeat_sec() -> float:
+    """流式等待期间的状态心跳间隔（settings.json -> agent.stream_heartbeat_sec）。
+
+    默认 15s，小于前端 25s 的「可能卡住」判定阈值：本地模型预填充大 prompt
+    时几分钟不出首字，靠它持续喂状态行，用户能看到真实等待时长。
+    0 = 关闭。
+    """
+    try:
+        v = float(load_config().get("agent", {}).get("stream_heartbeat_sec", 15) or 0)
+        return max(0.0, min(v, 120.0))
+    except Exception:
+        return 15.0
+
+
+async def _iter_with_heartbeat(agen, interval: float):
+    """包一层等待心跳：产出 ("chunk", c) / ("status", 文案)。
+
+    底层读取始终放在同一个 Task 里反复 wait——心跳超时只影响等待，绝不取消
+    读取。取消 AsyncStream 的 anext 会直接把整条流断掉，比卡住更难恢复
+    （本地 llama.cpp 还会继续算，重发请求只会排队叠加）。
+    """
+    pending = asyncio.ensure_future(agen.__anext__())
+    last = time.monotonic()
+    try:
+        while True:
+            if interval > 0:
+                done, _ = await asyncio.wait({pending}, timeout=interval)
+            else:
+                await asyncio.wait({pending})
+                done = {pending}
+            if not done:
+                yield "status", (f"模型推理中，距上次输出已 "
+                                 f"{time.monotonic() - last:.0f}s…（任务未中断）")
+                continue
+            try:
+                chunk = pending.result()
+            except StopAsyncIteration:
+                return
+            pending = asyncio.ensure_future(agen.__anext__())
+            last = time.monotonic()
+            yield "chunk", chunk
+    finally:
+        if not pending.done():
+            pending.cancel()
+
+
+async def _stream_with_retry(stream, create_stream, *, max_retries: int,
+                             config: Optional[dict] = None):
     """流式读取 + 中途断网自动重试（瞬时错误）。
 
     产出 (kind, payload)：
@@ -1379,13 +1512,20 @@ async def _stream_with_retry(stream, create_stream, *, max_retries: int):
         tool_calls_buffer = {}
         has_tool_calls = False
         try:
-            # 静默看门狗包裹每次读取：首包/块间隔分档计时，卡死
-            # 提前到 45s 发现（httpx read timeout 120s 兜底不再是一刀切）
-            async for chunk in _watchdog_stream(
-                    stream,
-                    first_byte_timeout=_stream_first_byte_timeout(),
-                    idle_timeout=_stream_idle_timeout(),
+            # 静默看门狗包裹每次读取：首包/块间隔分档计时，卡死提前发现；
+            # 外层再包心跳，长等待时持续给前端状态行（不取消底层读取）。
+            async for _ev, _data in _iter_with_heartbeat(
+                    _watchdog_stream(
+                        stream,
+                        first_byte_timeout=_stream_first_byte_timeout(config),
+                        idle_timeout=_stream_idle_timeout(config),
+                    ),
+                    _stream_heartbeat_sec(),
             ):
+                if _ev == "status":
+                    yield "status", _data
+                    continue
+                chunk = _data
                 # 兼容 openai 1.65.5：AsyncStream 无 .usage 属性，
                 # 需在迭代中手动捕获最后一个带 usage 的 chunk
                 if getattr(chunk, "usage", None) is not None:
@@ -1601,6 +1741,9 @@ def load_config_for(user_id: str) -> dict:
             cfg["base_url"] = base
             cfg["api_key"] = str(prov.get("api_key") or "")
         cfg["llm_provider_id"] = pid
+        # 供应商可声明自己的推理策略：本地小模型关思考是功能前提，不是调优。
+        if str(prov.get("reasoning_effort") or "").strip():
+            cfg["llm_reasoning_effort"] = str(prov["reasoning_effort"]).strip().lower()
     if (llm.get("model") or "").strip():
         cfg["model"] = llm["model"].strip()
     elif prov and (prov.get("default_model") or "").strip():
@@ -1738,6 +1881,15 @@ def _repair_limit() -> int:
     return max(v, 0)
 
 
+def _verification_nudge_limit() -> int:
+    """改动后、准备交付前，最多强催几次补验证。0 表示只记录不催。"""
+    try:
+        v = int(load_config().get("agent", {}).get("verify_max_attempts", 1))
+    except Exception:
+        v = 1
+    return max(0, min(v, 3))
+
+
 def _plan_gate_on() -> bool:
     """大任务规划闸门开关（settings.json -> agent.plan_gate，默认开启）。
 
@@ -1785,6 +1937,15 @@ def _task_verify_cmd() -> str:
         return ""
 
 
+def _engineering_frame_block(message: str) -> str:
+    """开放式/纠偏任务的一次性交付框架；判定与文案在同一个小模块里维护。"""
+    try:
+        from harness.engineering import frame_block
+        return frame_block(message)
+    except Exception:
+        return ""
+
+
 def _auto_rollback_on_syntax() -> bool:
     """语法级失败后是否自动回滚到轮前快照（默认开启）。
 
@@ -1822,19 +1983,28 @@ def _work_lean_context() -> bool:
         return True
 
 
-def _reasoning_extra(mode: str = "daily") -> Optional[dict]:
-    """按模式返回推理强度参数（extra_body 形式），只对硅基流动推理模型生效。
+def _reasoning_extra(mode: str = "daily", config: Optional[dict] = None) -> Optional[dict]:
+    """按模式返回推理强度参数（extra_body 形式）。
 
-    - daily（日常闲聊）：低强度 + 小预算，简单问题快速回应、不空转；
-    - programming（工程任务）：高强度 + 大预算，复杂任务深入思考；
-    - 预算 <= 0 / 未配置 = 不设上限：不下发 thinking_budget，让模型想多久想多久；
-    - 强度与预算可在 settings.json -> reasoning 里覆盖，enabled=false 可整体关闭。
-    其他渠道（Ollama / opencode zen 等）不认识这些参数，一律返回 None。
+    - 供应商声明了 llm_reasoning_effort 时以它为准，对所有渠道生效。本地量化模型
+      必须能关思考：实测 Q2_0 27B 在工程模式 prompt 下把 thinking 变成无限复读，
+      482 秒只吐 reasoning、正文 0 字，用户看到的就是「点了没反应」；
+    - 否则按硅基流动推理模型分模式：daily 低强度 + 小预算，programming 高强度 + 大预算；
+    - 预算 <= 0 / 未配置 = 不设上限；强度与预算可在 settings.json -> reasoning 覆盖；
+    - 其他渠道（Ollama / opencode zen 等）不认识这些参数，一律返回 None。
     """
-    try:
-        cfg = load_config()
-    except Exception:
-        cfg = {}
+    cfg = config if isinstance(config, dict) else None
+    if cfg is None:
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = {}
+    override = str((cfg or {}).get("llm_reasoning_effort") or "").strip().lower()
+    if override:
+        if override in ("none", "off", "false", "disabled"):
+            return {"reasoning_effort": "none"}
+        if override in ("low", "medium", "high", "max"):
+            return {"reasoning_effort": override}
     base = str(cfg.get("base_url") or "")
     model = str(cfg.get("model") or "")
     if "siliconflow.cn" not in base:
@@ -2329,27 +2499,29 @@ _CROSS_FP_LIMIT = 4000
 # 「连续单发只读」检测：只统计同一轮 pending 里的同名工具（见 _tool_name_counts）
 # 看不见真正烧时间的那类浪费 —— 模型每轮只发 1 个只读调用、连发好几轮，每轮付一次
 # 秒级 LLM 往返。判据必须严格（本轮恰好 1 个工具且它只读），否则提示会打在正常行为上。
-SINGLE_RO_STREAK_N = 3
+SINGLE_RO_STREAK_N = 2
 SINGLE_RO_NAMES_MAX = 6
 
 
-def _is_readonly_tool(name: str) -> bool:
+def _is_readonly_tool(name: str, arguments=None) -> bool:
     """只读判定，唯一权威名单是 harness.tool_sched.READONLY_TOOLS。
     拿不到调度器就返回 False —— 宁可漏报，也不能在写工具上暗示「可以并行」。"""
     try:
         from harness.tool_sched import is_readonly
-        return is_readonly(name)
+        return is_readonly(name, arguments)
     except Exception:
         return False
 
 
-def _single_ro_note(streak: int, names: list, pending_names: list) -> tuple:
+def _single_ro_note(streak: int, names: list, pending_names: list,
+                    pending_args: list = None) -> tuple:
     """更新「连续单发只读」计数，返回 (streak, names, 本轮是否该给反馈)。
 
     只有「本轮恰好 1 个工具且它只读」才累加；多工具、写工具、纯文本轮一律清零。
     每满 SINGLE_RO_STREAK_N 轮给一次反馈而非每轮都给：长串行会被覆盖，又不会刷屏。
     """
-    if len(pending_names) == 1 and _is_readonly_tool(pending_names[0]):
+    args = pending_args[0] if pending_args and len(pending_args) == 1 else None
+    if len(pending_names) == 1 and _is_readonly_tool(pending_names[0], args):
         streak += 1
         names = (list(names) + [pending_names[0]])[-SINGLE_RO_NAMES_MAX:]
         return streak, names, streak % SINGLE_RO_STREAK_N == 0
@@ -4254,14 +4426,21 @@ def _build_llm_client(base_url: str, api_key: str, proxy: str | None = None,
         sid = session_id or str(uuid.uuid4())
         extra_headers["x-opencode-session"] = sid
         extra_headers["User-Agent"] = "dabai-agent/1.0"
+    # 本地推理（llama.cpp / Ollama）要先跑完整个 prompt 预填充才出首 token，
+    # 大上下文下几分钟很正常：读超时交给我们自己的静默看门狗分档判定，
+    # 客户端只保留连接超时，避免 120s/600s 先于看门狗把流掐断。
+    local = is_local_url(base_url)
+    timeout = (_httpx.Timeout(None, connect=30.0) if local
+               else _httpx.Timeout(120.0, connect=30.0))
     return AsyncOpenAI(
         api_key=api_key,
         base_url=base_url,
+        timeout=timeout,
         default_headers=extra_headers or None,
         http_client=_httpx.AsyncClient(
             transport=_model_first_transport(inner),
             trust_env=False,
-            timeout=_httpx.Timeout(120.0, connect=30.0),
+            timeout=timeout,
         ),
     )
 
@@ -4455,7 +4634,8 @@ class AIAgent:
         # 初始化记忆（绑定当前活动角色卡片对应的独立记忆命名空间）
         self.memory = ChatMemory(user_id=self.user_id, namespace=self._active_memory_namespace())
         self.memory.set_llm_client(self._client, self._config["model"],
-                                   aux=self._aux_llm())
+                                   aux=self._aux_llm(),
+                                   llm_extra=_reasoning_extra("daily", self._config))
         await self.memory.get_or_create_session()
 
         # 注册进 harness 监督运行时（此后全部 LLM/工具调用受监督）
@@ -4519,7 +4699,8 @@ class AIAgent:
             self._output_cap = 0
             if self.memory:
                 self.memory.set_llm_client(self._client, self._config.get("model", ""),
-                                           aux=self._aux_llm())
+                                           aux=self._aux_llm(),
+                                           llm_extra=_reasoning_extra("daily", self._config))
             # 同步更新监督运行时里的注册信息（模型/提供方已变）
             runtime = _get_runtime()
             if runtime is not None:
@@ -5112,7 +5293,7 @@ class AIAgent:
                 top_p=config.get("top_p", 0.9),
                 stream=False,
             )
-            _reason_extra = _reasoning_extra(mode)
+            _reason_extra = _reasoning_extra(mode, config)
             if _reason_extra:
                 kwargs["extra_body"] = _reason_extra
             resp = await self._retry_create(**kwargs)
@@ -5148,6 +5329,11 @@ class AIAgent:
                     kwargs["messages"] = _ensure_reasoning_echo(kwargs["messages"])
         except Exception:
             pass
+        # arguments 必须是合法 JSON 才发（严格服务端会 5xx 拒绝半截 JSON）
+        # system 也只许出现在开头（llama.cpp 的 Jinja 模板会 raise_exception 拒绝）
+        if kwargs.get("messages"):
+            kwargs["messages"] = _merge_system_messages(
+                _sanitize_tool_call_args(kwargs["messages"]))
         # 已撞过渠道输出上限：每轮先压住再发，避免每轮都先失败一次、白付一整轮全价 prompt
         # （同 _reasoning_echo_required 的教训）
         if getattr(self, "_output_cap", 0):
@@ -5156,9 +5342,22 @@ class AIAgent:
         attempt = 0
         _cap_repaired = False  # 输出上限修复：每次调用最多修一次
         started = time.monotonic()
+        # 本地推理（llama.cpp / Ollama）：非流式调用包含整段生成，流式调用至少要等到
+        # 响应头 / prompt 预填充结束，harness 默认 180s 会把慢本地模型直接判超时并
+        # 反复重发（重发不会取消服务端推理，只会排队叠加）。本地链路放宽到 900s。
+        _call_timeout = None
+        try:
+            if is_local_url(str((self._config or {}).get("base_url") or "")):
+                _call_timeout = 900.0
+        except Exception:
+            _call_timeout = None
         while True:
             try:
                 if runtime is not None:
+                    if _call_timeout is not None:
+                        return await runtime.supervise_llm(
+                            kind, lambda: self._create_with_reason_fallback(**kwargs),
+                            timeout=_call_timeout)
                     return await runtime.supervise_llm(
                         kind, lambda: self._create_with_reason_fallback(**kwargs))
                 try:
@@ -5595,7 +5794,7 @@ class AIAgent:
         """「连续单发只读」的事实反馈，只加给 LLM 那份结果（UI 与记忆库保持原样）。
 
         为什么不只靠规则区的「并行优先」：那条规则实测两天并行度纹丝不动
-        （每批 1.08 个工具）。改成在模型刚做完时告诉它「你已经连着 3 轮各发 1 个
+        （每批 1.08 个工具）。改成在模型刚做完时告诉它「你已经连着 2 轮各发 1 个
         只读」——事实反馈比抽象要求有效，而且这次有埋点能验证。
         """
         if not self._single_ro_armed:
@@ -5605,7 +5804,9 @@ class AIAgent:
         return (
             f"\n\n【并行提示】你已连续 {self._single_ro_streak} 轮各只发 1 个只读工具"
             f"（{names}）。只读调用之间无冲突、同一轮可以并行发出——"
-            "下次需要多个只读信息时请一次发完，每省一轮就省一次秒级往返。")
+            "下一步只要还能列出 2 个不依赖彼此结果的查询/读文件/搜代码动作，"
+            "就把它们放进同一个工具批次，别再发第三次单工具往返。"
+            "只有后一个参数确实依赖前一个结果时才继续串行。")
 
     def _restore_plan_miss(self) -> None:
         """重启后把上一进程的 streak/armed 接回来（同 sid 才恢复）。
@@ -6143,8 +6344,16 @@ class AIAgent:
         """
         if getattr(self, "_plan_gate_blocked", False):
             return ""
-        if not _plan_gate_on() or not self._is_big_turn():
+        if not _plan_gate_on():
             return ""
+        if not self._is_big_turn():
+            try:
+                from harness.engineering import needs_frame
+                _frame_needed = needs_frame(getattr(self, "_turn_user_message", ""))
+            except Exception:
+                _frame_needed = False
+            if not _frame_needed:
+                return ""
         try:
             if not _is_edit_call(tool_name, arguments):
                 return ""
@@ -6179,15 +6388,22 @@ class AIAgent:
                     "主控统一跑真实验收。\n"
                     "该技能不可用时退回 task_open(..., verify=验收命令, layout=目录/接口约定)。"
                     "落盘后重试本次编辑——本闸门只拦一次。")
-        return ("未执行：这是个大任务，先把「交付契约」落盘再动手。请调用 "
-                "task_open(goal=用户目标, acceptance=[...], steps=[...], "
-                "verify=验收命令, layout=目录/接口约定)：\n"
+        return ("未执行：这是大任务、开放式目标或纠偏请求，第一笔改动前先把"
+                "「结果 + 全局约束 + 验收」落盘。请调用 "
+                "task_open(goal=用户原话, intent=真正要达成的结果, "
+                "constraints=[必须保留的现有行为/数据/接口], "
+                "risks=[调用方/相邻流程/边界条件], acceptance=[...], "
+                "steps=[...], verify=验收命令, layout=目录/接口约定)：\n"
+                "· intent：不要抄动作，写用户最终要看到/用到什么；\n"
                 "· acceptance：逐条可取证；\n"
                 "· verify：一条能直接跑出结果的命令（pytest / npm test / 脚本入口）；"
                 "用户没给就自己定一条，别留空；\n"
                 "· layout：目录/文件结构与关键接口签名——拆给子智能体并行时，"
                 "不共用这套约定必然对不上；\n"
-                "已有任务则用 task_step(verify=..., layout=...) 补写。"
+                "· 能从历史/代码/工具查清的歧义先查；只有不同选择会改变实现方向，"
+                "且查不到时才问用户一个具体问题。\n"
+                "已有任务则用 task_step(intent=..., constraints=..., risks=..., "
+                "verify=..., layout=...) 补写。"
                 "落盘后重试本次编辑即可。若本会话没有 task_open 工具，"
                 "或你确认这只是个小改动，直接重试本次编辑——本闸门只拦一次。")
 
@@ -6742,8 +6958,16 @@ class AIAgent:
         except Exception:
             pass
 
+        # 开放式/纠偏任务的交付框架放在动态尾部：它随本轮原话变化，
+        # 不能拼进稳定前缀，否则每轮都会作废整段历史缓存。
+        engineering_msg = None
+        if tools:
+            _eng_block = _engineering_frame_block(message)
+            if _eng_block:
+                engineering_msg = {"role": "system", "content": _eng_block}
+
         # 交付契约：工程模式下首次落盘改动会自动开一条 source=auto 的交付记录，
-        # 轮末有验证回执→验收通过；没有→留痕关闭，并在最终答复里标注「未验证」。
+        # 轮末有验证回执→验收通过；没有→保持打开并在最终答复里标注「未验证」。
         try:
             _delivery.begin(self._current_turn_id, message,
                             mode=locals().get("mode", ""),
@@ -7062,6 +7286,8 @@ class AIAgent:
             _task_block = _harness_task_block()
             if _task_block:
                 messages.append({"role": "system", "content": _task_block})
+            if engineering_msg:
+                messages.append(engineering_msg)
             _balance_block = _harness_balance_block()
             if _balance_block:
                 messages.append({"role": "system", "content": _balance_block})
@@ -7148,6 +7374,8 @@ class AIAgent:
             _task_block = _harness_task_block()
             if _task_block:
                 messages.append({"role": "system", "content": _task_block})
+            if engineering_msg:
+                messages.append(engineering_msg)
             _balance_block = _harness_balance_block()
             if _balance_block:
                 messages.append({"role": "system", "content": _balance_block})
@@ -7252,6 +7480,7 @@ class AIAgent:
         eff_plan_hints = 0      # 本轮注入的「多步轮未提清单」反馈次数（准则段埋点）
         eff_plan_recaps = 0     # 本轮注入的「清单状态回显」次数（驱动逐步更新）
         eff_verify_hints = 0    # 本轮注入的「改完码没同轮验证」反馈次数（准则段埋点）
+        eff_verify_nudges = 0   # 收尾前强制补验证的次数（交付闸门出口）
         eff_predict_hints = 0   # 本轮注入的「预测落空」反馈次数（预测-对账账本的唯一出口）
         # 本轮 shell 里跑验证命令（pytest/py_compile）的次数：没有它，「改了码跑 pytest」
         # 与「改了码 ls 一下」在 turn_metrics 里长得一样，审计只能按工具名误判成没验证。
@@ -7574,6 +7803,7 @@ class AIAgent:
                     "plan_hints": eff_plan_hints,
                     "plan_recaps": eff_plan_recaps,
                     "verify_hints": eff_verify_hints,
+                    "verify_nudges": eff_verify_nudges,
                     "predict_hints": eff_predict_hints,
                     "verify_shell_hits": eff_verify_shell,
                     # 「改前必读」：规则区「证据优先」的唯一数据源（分母为 0 时不判）。
@@ -7760,7 +7990,7 @@ class AIAgent:
                         top_p=config.get("top_p", 0.9),
                         stream=False,
                     )
-                    _reason_extra = _reasoning_extra(mode)
+                    _reason_extra = _reasoning_extra(mode, config)
                     if _reason_extra:
                         _tool_kwargs["extra_body"] = _reason_extra
                     resp = await self._retry_create(**_tool_kwargs)
@@ -7786,6 +8016,12 @@ class AIAgent:
                 else:
                     _t_req = time.perf_counter()
                     _ttft_ms = -1.0
+                    # 本地推理首 token 慢（要先跑完整个 prompt 预填充），先给一行可见
+                    # 状态；首个增量/本轮结束时清掉，避免「几分钟界面毫无反应」。
+                    _slow_hint = ""
+                    if is_local_url(str(config.get("base_url") or "")):
+                        _slow_hint = "本地模型推理中（长上下文首字可能要几分钟，请稍候）…"
+                        yield TurnStatus(_slow_hint)
                     async def _create_stream():
                         _normalize_tool_rounds(messages)
                         kwargs = dict(
@@ -7798,7 +8034,7 @@ class AIAgent:
                             tools=tools,
                             tool_choice="auto" if tools else None,
                         )
-                        _reason_extra = _reasoning_extra(mode)
+                        _reason_extra = _reasoning_extra(mode, config)
                         if _reason_extra:
                             kwargs["extra_body"] = _reason_extra
                         if usage_enabled:
@@ -7831,9 +8067,14 @@ class AIAgent:
                     # - 工具调用参数只在流完整结束后才执行，中途失败可安全丢弃重来。
                     async for _kind, _payload in _stream_with_retry(
                             stream, _create_stream,
-                            max_retries=_stream_retry_count()):
+                            max_retries=_stream_retry_count(),
+                            config=config):
                         if _ttft_ms < 0:
                             _ttft_ms = (time.perf_counter() - _t_req) * 1000
+                        if _kind in ("reasoning", "text", "done") and _slow_hint:
+                            # 首字已到（或本轮已结束）：撤掉「本地推理中」提示
+                            yield TurnStatus("")
+                            _slow_hint = ""
                         if _kind == "reasoning":
                             # 真实推理步骤：进正文（不被工具轮撤回）+ 语音朗读
                             reasoning_all += _payload
@@ -7932,6 +8173,7 @@ class AIAgent:
                 # 先回灌失败摘录、要求「改 → 重跑同一条验证」；次数用尽或原地重复才停，
                 # 停止时给出结构化诊断并让任务保持打开（finalize 按 verify_failed 处理）。
                 _repair_note = ""
+                _unverified_note = ""
                 try:
                     _rep = _delivery.repair_needed(self._current_turn_id)
                 except Exception:
@@ -7975,6 +8217,40 @@ class AIAgent:
                                         _rb = ""
                                     if _rb and "还原：" in _rb:
                                         _repair_note += "\n\n【已自动回滚本轮改动】\n" + _rb
+                # 更常见的一种半成品：改完根本没跑验证就准备交付。这里在“即将结束”
+                # 这一刻强制补一轮验证；不是提醒模型“最好验”，而是让最终答案晚一轮出现。
+                if (not _repair_note and not budget_break and not loop_break):
+                    try:
+                        _unv = _delivery.unverified_needed(self._current_turn_id)
+                    except Exception:
+                        _unv = {}
+                    if _unv:
+                        _ulimit = _verification_nudge_limit()
+                        _uattempts = int(_unv.get("attempts") or 0)
+                        if _ulimit > 0 and _uattempts < _ulimit:
+                            try:
+                                _up = _delivery.unverified_prompt(
+                                    self._current_turn_id, limit=_ulimit)
+                            except Exception:
+                                _up = ""
+                            if _up:
+                                if assistant_content and assistant_content.strip():
+                                    messages.append({"role": "assistant",
+                                                     "content": assistant_content})
+                                messages.append({"role": "system", "content": _up})
+                                eff_verify_nudges += 1
+                                yield TurnStatus(
+                                    f"改动还未验证，正在补验证"
+                                    f"（{_uattempts + 1}/{_ulimit}）……")
+                                continue
+                        elif _ulimit > 0:
+                            try:
+                                _unverified_note = _delivery.unverified_give_up(
+                                    self._current_turn_id)
+                            except Exception:
+                                _unverified_note = ""
+                            if _unverified_note:
+                                stop_reason = "verify_failed"
                 # 端到端验收：大任务只有单测/类型检查回执、没真跑一次产物 →
                 # 先催一次真实入口（一轮只催一次）；补催后仍没跑，就写进最终答复，
                 # 不让「测试绿」冒充「用户能用」。
@@ -8011,6 +8287,8 @@ class AIAgent:
                 # 且诊断里有命令、输出与建议，信息量更全。
                 if _repair_note:
                     _dv_note = _repair_note
+                elif _unverified_note:
+                    _dv_note = _unverified_note
                 elif _need_e2e:
                     try:
                         _dv_note = _delivery.e2e_note(self._current_turn_id)
@@ -8104,7 +8382,8 @@ class AIAgent:
                 # 跨轮串行观测：文本协议每轮只有一个工具，正是「单发」判据的现场
                 (self._single_ro_streak, self._single_ro_names,
                  self._single_ro_armed) = _single_ro_note(
-                    self._single_ro_streak, self._single_ro_names, [tool_name])
+                    self._single_ro_streak, self._single_ro_names, [tool_name],
+                    [arguments])
 
                 # 断点落盘（b：文本协议轮，工具即将执行）
                 await _save_round_ckpt(
@@ -8340,7 +8619,8 @@ class AIAgent:
                 (self._single_ro_streak, self._single_ro_names,
                  self._single_ro_armed) = _single_ro_note(
                     self._single_ro_streak, self._single_ro_names,
-                    [tn for _i, tn, _a in pending])
+                    [tn for _i, tn, _a in pending],
+                    [_a for _i, _tn, _a in pending])
                 for i, (_tc, tn, _s, _args, err) in enumerate(prepared):
                     if err:
                         outcomes[i] = (err, False)
@@ -8724,11 +9004,15 @@ class AIAgent:
 
             async def _review_llm(prompt: str) -> str:
                 # 复核是收尾的附加动作，绝不能用它把整轮流式输出挂住。
+                _rev_kwargs = dict(
+                    model=self._config.get("model", ""),
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0, max_tokens=500, stream=False)
+                _rev_extra = _reasoning_extra("daily", self._config)
+                if _rev_extra:
+                    _rev_kwargs["extra_body"] = _rev_extra
                 resp = await asyncio.wait_for(
-                    self._client.chat.completions.create(
-                        model=self._config.get("model", ""),
-                        messages=[{"role": "user", "content": prompt}],
-                        temperature=0, max_tokens=500, stream=False),
+                    self._client.chat.completions.create(**_rev_kwargs),
                     timeout=20)
                 # 复核也是真实花费，记进本轮预算，避免成本看板漏算。
                 try:

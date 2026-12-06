@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>麦克风自检</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+      background: #14161f;
+      color: #e8ecf4;
+      margin: 0;
+      padding: 24px 28px 60px;
+      font-size: 15px;
+      line-height: 1.6;
+    }
+
+    h1 {
+      font-size: 20px;
+      margin: 0 0 4px;
+    }
+
+    .sub {
+      color: #8b93a7;
+      font-size: 13px;
+      margin-bottom: 18px;
+    }
+
+    button {
+      background: #3d7bff;
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 10px 20px;
+      font-size: 15px;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      background: #39415a;
+      cursor: default;
+    }
+
+    #env {
+      margin: 16px 0;
+      padding: 12px 14px;
+      background: #1c1f2c;
+      border-radius: 8px;
+      font-size: 13px;
+      color: #b9c1d4;
+      white-space: pre-wrap;
+    }
+
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      margin-top: 14px;
+      font-size: 14px;
+    }
+
+    th,
+    td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid #262b3b;
+      vertical-align: middle;
+    }
+
+    th {
+      color: #8b93a7;
+      font-weight: 500;
+      font-size: 13px;
+    }
+
+    .bar {
+      width: 120px;
+      height: 8px;
+      background: #262b3b;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    .bar>i {
+      display: block;
+      height: 100%;
+      width: 0;
+      background: #35d07f;
+      transition: width .08s linear;
+    }
+
+    .ok {
+      color: #35d07f;
+    }
+
+    .bad {
+      color: #ff6b6b;
+    }
+
+    .warn {
+      color: #ffb340;
+    }
+
+    .tag {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      background: #3a2b1c;
+      color: #ffb340;
+      margin-left: 6px;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>麦克风自检</h1>
+  <div class="sub">点一次按钮，逐个试每路麦克风。有电平跳动的才是能用的真麦克风。</div>
+  <button id="go">开始自检</button>
+  <div id="env">等待…</div>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:34%">设备</th>
+        <th style="width:150px">实时电平</th>
+        <th style="width:90px">峰值</th>
+        <th>结果</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <script>
+    const VIRTUAL = ['steam streaming', 'ivcam', 'ndi webcam', 'virtual', 'vb-audio', 'voicemeeter', 'xreal'];
+    const $env = document.getElementById('env');
+    const $rows = document.getElementById('rows');
+    const $go = document.getElementById('go');
+
+    function envText(t) { $env.textContent = t; }
+
+    function row(label) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td>' + label + '</td><td><div class="bar"><i></i></div></td><td class="peak">—</td><td class="res">检测中…</td>';
+      $rows.appendChild(tr);
+      return tr;
+    }
+
+    async function probe(dev, tr) {
+      const bar = tr.querySelector('.bar > i');
+      const peakCell = tr.querySelector('.peak');
+      const resCell = tr.querySelector('.res');
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            deviceId: dev.deviceId ? { exact: dev.deviceId } : undefined,
+            echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+            channelCount: 1, sampleRate: { ideal: 48000 }
+          }
+        });
+      } catch (e) {
+        resCell.className = 'res bad';
+        resCell.textContent = e.name + '：' + (e.message || '').slice(0, 60);
+        return;
+      }
+      const track = stream.getAudioTracks()[0];
+      const real = track && track.label ? track.label : dev.label;
+      const ac = new AudioContext();
+      const an = ac.createAnalyser();
+      an.fftSize = 1024;
+      ac.createMediaStreamSource(stream).connect(an);
+      const buf = new Float32Array(an.fftSize);
+      let peak = 0;
+      const t0 = performance.now();
+      while (performance.now() - t0 < 2500) {
+        an.getFloatTimeDomainData(buf);
+        let m = 0;
+        for (let i = 0; i < buf.length; i++) m = Math.max(m, Math.abs(buf[i]));
+        peak = Math.max(peak, m);
+        bar.style.width = Math.min(100, m * 140) + '%';
+        await new Promise(r => setTimeout(r, 60));
+      }
+      bar.style.width = '0%';
+      peakCell.textContent = peak.toFixed(3);
+      const db = peak > 0 ? (20 * Math.log10(peak)).toFixed(0) : '-inf';
+      resCell.className = 'res ' + (peak > 0.002 ? 'ok' : 'bad');
+      resCell.textContent = peak > 0.002 ? '有声音（' + db + ' dB）' : '全静音（' + db + ' dB）——选错了或没在说话';
+      if (real && dev.label && real !== dev.label) resCell.textContent += '｜实际录到：' + real;
+      stream.getTracks().forEach(t => t.stop());
+      await ac.close();
+    }
+
+    $go.onclick = async () => {
+      $go.disabled = true;
+      $rows.innerHTML = '';
+      const lines = [];
+      lines.push('页面地址：' + location.href);
+      lines.push('安全上下文（secure context）：' + (window.isSecureContext ? '是 ✅' : '否 ❌ 非 https/localhost 拿不到麦克风'));
+      lines.push('mediaDevices 可用：' + (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? '是' : '否'));
+      try {
+        const p = await navigator.permissions.query({ name: 'microphone' });
+        lines.push('浏览器麦克风权限：' + p.state);
+      } catch (e) {
+        lines.push('浏览器麦克风权限：查询不支持（' + e.name + '）');
+      }
+      envText(lines.join('\n'));
+
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const inputs = all.filter(d => d.kind === 'audioinput');
+      lines.push('检测到音频输入设备：' + inputs.length + ' 路');
+      envText(lines.join('\n'));
+
+      for (const dev of inputs) {
+        const name = dev.label || '(未命名设备 ' + dev.deviceId.slice(0, 6) + ')';
+        const isV = VIRTUAL.some(v => (dev.label || '').toLowerCase().includes(v));
+        const tr = row(name + (isV ? '<span class="tag">虚拟设备</span>' : ''));
+        await probe(dev, tr);
+      }
+      $go.disabled = false;
+      $go.textContent = '重新自检';
+    };
+  </script>
+</body>
+
+</html>

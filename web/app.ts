@@ -20,6 +20,7 @@ import init_10_tts_lipsync from './js/core/10_tts_lipsync.ts';
 import init_11_voice_record from './js/audio/11_voice_record.ts';
 import init_12_vad_auto from './js/core/12_vad_auto.ts';
 import init_12b_silero_vad from './js/core/12b_silero_vad.ts';
+import init_13_wake_word from './js/audio/13_wake_word.ts';
 import init_13_messages from './js/ui/13_messages.ts';
 import init_14_toast from './js/ui/14_toast.ts';
 import init_15_model_ui from './js/ui/15_model_ui.ts';
@@ -85,6 +86,8 @@ init_10_tts_lipsync(App);
 init_11_voice_record(App);
 init_12_vad_auto(App);
 init_12b_silero_vad(App);
+// 唤醒词跟在 VAD 之后：它包裹 handleWSMessage，要等 09 和 12 都挂好再拦消息
+init_13_wake_word(App);
 init_13_messages(App);
 init_14_toast(App);
 init_15_model_ui(App);

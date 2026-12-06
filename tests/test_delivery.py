@@ -55,15 +55,34 @@ def test_verified_receipt_clears_footnote(tmp_path):
     assert auto and auto[0]["status"] == "done" and not auto[0].get("forced")
 
 
-def test_auto_task_forced_when_unverified(tmp_path):
+def test_auto_task_stays_open_when_unverified(tmp_path):
     task_context.reset_root(str(tmp_path))
-    _begin("t-forced", auto_task=True)
+    _begin("t-held", auto_task=True)
     delivery.note_tool(
-        "t-forced", "code_edit", {"path": "a.py"}, True, "ok",
+        "t-held", "code_edit", {"path": "a.py"}, True, "ok",
         is_edit=True, is_verify=False)
-    delivery.finalize("t-forced")
+    delivery.finalize("t-held")
     auto = [t for t in task_context.list_tasks() if t.get("source") == "auto"]
-    assert auto and auto[0]["status"] == "done" and auto[0].get("forced") is True
+    assert auto and auto[0]["status"] == "open"
+    assert auto[0].get("forced") is not True
+    assert auto[0].get("hold_reason")
+
+
+def test_unverified_gate_has_bounded_retry_and_exit(tmp_path):
+    task_context.reset_root(str(tmp_path))
+    _begin("t-gate", auto_task=False)
+    delivery.note_tool(
+        "t-gate", "code_edit", {"path": "worker.py"}, True, "ok",
+        is_edit=True, is_verify=False)
+    assert delivery.unverified_needed("t-gate")["attempts"] == 0
+    prompt = delivery.unverified_prompt("t-gate", limit=1)
+    assert "交付前验证未完成 1/1" in prompt
+    assert "worker.py" in prompt
+    assert "pytest" in prompt or "py_compile" in prompt
+    assert delivery.unverified_needed("t-gate")["attempts"] == 1
+    note = delivery.unverified_give_up("t-gate")
+    assert "未验证" in note
+    assert delivery.metrics("t-gate")["unverified_exhausted"] is True
 
 
 def test_manual_task_is_never_auto_closed(tmp_path):

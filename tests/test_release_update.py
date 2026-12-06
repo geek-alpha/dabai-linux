@@ -23,6 +23,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import pytest
 import re
 import shutil
@@ -264,6 +265,8 @@ def test_update_writes_code_and_spares_experience(tmp_path):
         assert (root / rel).read_bytes() == data, f"经历文件被动了：{rel}"
 
 
+@pytest.mark.skipif(os.name == "nt",
+                    reason="NTFS 没有 exec 位：chmod 只动只读位，0o755 无法表达（部署侧只在 Linux 验）")
 def test_package_exec_bit_survives_install(tmp_path):
     """包内 755 的文件落地后必须还是 755。
 

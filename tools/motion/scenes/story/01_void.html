@@ -1,0 +1,114 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":7,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  #stage{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script src="../../lib/glsl.js"></script>
+<script src="../../lib/engine.js"></script>
+<script src="../../lib/story.js"></script>
+<script>
+// 幕一 / 虚空 —— 什么都还没有，只有一切正在被拖向同一点。
+// V1 画的是"时空经纬"，出来是一张等高线地图，还有一条 atan 分支切出的横向亮线：
+// 线只是在讲道理，运动才让人相信有引力。V2 改成源空间对流向心输运——
+// 屏幕上的每个点都由更远方的物质填充，整片尘埃向中心流，而且越到后来越急。
+window.SCENE = {
+  frag: `
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.045);
+
+  float t = uTime;
+  // 开场必须真的黑：前 1.3 秒不给任何东西，让眼睛先适应
+  float reveal = smoothstep(1.30, 3.30, t);
+
+  // 火种位置在量子抖动里游移，幅度极小——大了就变成"镜头在漂"，会掉质感
+  vec2 cpos = vec2(0.0, 0.012);
+  cpos += 0.0017 * vec2(snoise3(vec3(0.0, 0.0, t * 2.6)),
+                        snoise3(vec3(4.7, 1.3, t * 2.2)));
+
+  vec2 d = uv - cpos;
+  float r = length(d);
+  float ang = atan(d.y, d.x);
+
+  // 向心输运：把屏幕半径反推成"物质原本所在的半径"。
+  // 源半径随时间指数增长 → 同一个屏幕点不断由更远的物质填上，看起来就是往里流。
+  // 收缩率随进度加快，收尾那两秒才有"要塌了"的压迫感。
+  float rate = 0.105 + 0.075 * smoothstep(2.0, 7.0, t);
+  float rs = (r + 0.048) * exp(t * rate) - 0.048;
+  vec2 sp = vec2(cos(ang), sin(ang)) * rs;   // 源空间（笛卡尔，中心附近不会混叠）
+
+  // —— 尘埃颗粒：源空间里静止的点，随输运向内飞
+  vec2 cp = sp * 24.0;
+  vec2 ci = floor(cp);
+  vec2 cf = fract(cp) - 0.5;
+  float h = hash12(ci + 11.3);
+  float on = step(0.970, h);
+  float dotm = exp(-dot(cf, cf) * 30.0) * on;
+  float grain = 0.30 + 0.70 * hash12(ci + 5.7);
+
+  // 颗粒靠近中心时被点亮：外面只是暗尘，落进去才发亮
+  float heat = exp(-r * 2.10) * 1.05 + 0.06;
+  vec3 dust = mix(kelvin(9500.0), kelvin(2600.0), clamp(1.0 - r * 1.9, 0.0, 1.0));
+  vec3 col = dust * dotm * grain * heat * 0.060 * reveal;
+
+  // —— 极暗的丝缕：真空不空，底噪要有，但不能厚到变雾霾
+  float haze = warpedFbm(vec3(sp * 2.2, t * 0.16), 4, 1.3);
+  haze = pow(clamp(haze, 0.0, 1.0), 2.2);
+  // 底噪压到几乎不可见：0.030 时整屏是灰雾，虚空变成星云，主题就丢了
+  col += kelvin(8200.0) * haze * 0.0095 * reveal * (0.12 + 0.88 * exp(-r * 1.7));
+
+  // —— 火种：最后两秒才显形，前面的悬念全靠留白
+  float ignite = smoothstep(4.70, 6.90, t);
+  // 系数在 ignite=0 时必须是 0：旁白说"什么都没有"的六秒里，中心不许有亮斑
+  float core = exp(-r * r / 0.0000016) * (2.60 * ignite);
+  float halo = exp(-r / 0.0115) * (0.30 * ignite);
+  float wide = exp(-r / 0.0820) * (0.030 * ignite);
+  col += kelvin(2450.0 + 5700.0 * ignite) * (core + halo);
+  col += kelvin(3200.0) * wide;
+
+  // 量子泡沫：极稀疏的微光，只属于这一镜的"真空在涨落"
+  vec2 sq = floor(fc * 0.5);
+  float sh = hash12(sq + 41.0);
+  float spark = step(0.99890, sh) * (0.35 + 0.65 * abs(sin(t * 2.4 + sh * 90.0)));
+  col += kelvin(7200.0) * spark * 0.022 * reveal;
+
+  // 末尾蓄力：亮度抬起来，下一镜的爆胀才有"起跳前的下蹲"
+  col *= 1.0 + 0.46 * smoothstep(6.25, 7.00, t);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.34,
+    bloom: 0.62,
+    ca: 0.0075,
+    vignette: 1.26,
+    grain: 0.012,
+    halation: 0.24,
+    threshold: 0.72,
+    knee: 0.30,
+    tint: [1.0, 0.988, 0.972]
+  },
+  onFrame(t) { window.STORY.tick(t); }
+};
+
+window.STORY.init([
+  { t0: 1.5, t1: 4.3, text: '起初，什么都没有。' },
+  { t0: 4.6, t1: 7.0, text: '没有上，没有下，也没有时间。',
+    sub: '只有一粒比针尖还小一亿亿倍的火种' }
+]);
+
+window.Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

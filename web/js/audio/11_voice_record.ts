@@ -26,6 +26,51 @@ export default (function init(App: AppKernel) {
     sampleSize: { ideal: 16 }
   };
 
+  /* 虚拟/网络麦克风：设备在、也能被打开，但采到的永远是纯零静音。
+   * 本机实测 Steam Streaming Microphone / e2eSoft iVCam / NDI Webcam 全是 -91dB，
+   * 而 Windows 的默认输入恰恰常被这类设备占着 —— 用户说话等于对空气说。
+   * 命中名单时自动改用真实设备，并记住选择，只探测这一次。 */
+  const VIRTUAL_MIC = ['steam streaming', 'ivcam', 'ndi webcam', 'virtual', 'vb-audio', 'voicemeeter', 'xreal', 'loopback'];
+
+  App.getMicDeviceId = function getMicDeviceId() {
+    try { return localStorage.getItem('dabai.micDeviceId') || ''; } catch (e) { return ''; }
+  };
+
+  /* 换设备必须把旧流停掉，否则共享流还挂在旧设备上，切换等于没换 */
+  App.setMicDeviceId = function setMicDeviceId(id: string) {
+    try {
+      if (id) localStorage.setItem('dabai.micDeviceId', id);
+      else localStorage.removeItem('dabai.micDeviceId');
+    } catch (e) {}
+    if (App.micStream) {
+      try { App.micStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+      if (App.vadStream === App.micStream) App.vadStream = null;
+      App.micStream = null;
+    }
+  };
+
+  App.listMicDevices = async function listMicDevices(): Promise<MediaDeviceInfo[]> {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    return all.filter(d => d.kind === 'audioinput');
+  };
+
+  /* 全部非虚拟的真实麦克风（按系统枚举顺序）；label 要授权后才有，故必须在 getUserMedia 之后调 */
+  App.listRealMics = async function listRealMics(): Promise<MediaDeviceInfo[]> {
+    const devs = (await App.listMicDevices()).filter(d => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
+    return devs.filter(d => !VIRTUAL_MIC.some(v => (d.label || '').toLowerCase().includes(v)));
+  };
+
+  App.pickRealMic = async function pickRealMic(): Promise<MediaDeviceInfo | null> {
+    const real = await App.listRealMics();
+    return real[0] || null;
+  };
+
+  /* 麦克风持有者记名：同一路流被唤醒词 / VAD / 录音轮流借用，
+     谁在用就不能被别人的「延迟释放」停掉——否则借用的那方静默变成聋子。 */
+  App._micHolders = new Set<string>();
+  App._micHold = (name: string) => { App._micHolders.add(name); };
+  App._micRelease = (name: string) => { App._micHolders.delete(name); };
+
   /**
    * 校验并持有共享麦克风流，给轨道绑定 onended 监听以便自动清理。
    * 返回 { stream, fresh: boolean }，fresh=true 表示是新获取的流。
@@ -42,9 +87,49 @@ export default (function init(App: AppKernel) {
       if (App.vadStream === App.micStream) App.vadStream = null;
       App.micStream = null;
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: App.MIC_CONSTRAINTS
-    });
+    let stream: MediaStream;
+    const saved = App.getMicDeviceId();
+    const audioConstraint = (id?: string) => {
+      const c: MediaTrackConstraints = { ...App.MIC_CONSTRAINTS } as MediaTrackConstraints;
+      if (id) c.deviceId = { exact: id };
+      return c;
+    };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint(saved) });
+    } catch (err) {
+      // 记下的设备被拔了/deviceId 变了：清掉记忆退回默认，别让人卡死在一个打不开的设备上
+      if (!saved) throw err;
+      console.warn('[Voice] 指定的麦克风打不开，回退默认设备');
+      App.setMicDeviceId('');
+      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint() });
+    }
+    if (!saved) {
+      const track0 = stream.getAudioTracks()[0];
+      const label = track0 && track0.label ? track0.label : '';
+      if (VIRTUAL_MIC.some(v => label.toLowerCase().includes(v))) {
+        /* 逐个试候选：本机 Maono 那路设备在但打不开（等流会挂死），
+         * 只试第一个就会停在一个死设备上，永远拿不到声音。 */
+        const cands = await App.listRealMics();
+        let swapped = false;
+        for (const cand of cands) {
+          try {
+            const retry = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint(cand.deviceId) });
+            stream.getTracks().forEach(t => t.stop());
+            stream = retry;
+            App.setMicDeviceId(cand.deviceId);
+            const got = retry.getAudioTracks()[0];
+            console.warn('[Voice] 默认麦克风是虚拟设备「' + label + '」，已自动改用「' + (got ? got.label : cand.label) + '」');
+            swapped = true;
+            break;
+          } catch (e2) {
+            console.warn('[Voice] 设备打不开，跳过：' + (cand.label || cand.deviceId));
+          }
+        }
+        if (!swapped) {
+          App.showToast('默认麦克风是虚拟设备「' + label + '」，收不到声音，请在系统声音设置里换一个');
+        }
+      }
+    }
     // 绑定轨道结束监听，意外结束时自动清理
     stream.getAudioTracks().forEach(track => {
       track.onended = () => {

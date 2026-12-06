@@ -29,8 +29,10 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 import wave
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -45,6 +47,7 @@ from starlette.websockets import WebSocketState
 import attach_text
 import auth_core
 import email_verify
+import local_warm
 import music_lib
 import music_device
 import peer_mesh
@@ -117,7 +120,30 @@ ACTIVE_SPEAK_COOLDOWN = 40.0
 # 用户召唤等）时，AI 才会开始主动对话 —— "不一直废话"原则。
 ACTIVE_USER_GUARD = 60.0
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
+_LOG_FMT = "%(asctime)s [%(name)s] %(message)s"
+logging.basicConfig(level=logging.INFO, format=_LOG_FMT)
+
+
+def _attach_file_log() -> Optional[str]:
+    """把日志同时落一份到 logs/dabai-YYYYMMDD.log。
+
+    后台启动（cmd 窗口 / 计划任务）时 stderr 没人接管，窗口一关日志就没了，
+    出问题只能靠猜。落盘是唯一能事后查的办法。写不进去就静默放弃——
+    日志功能不该让服务起不来。
+    """
+    try:
+        log_dir = Path(__file__).parent / "logs"
+        log_dir.mkdir(exist_ok=True)
+        path = log_dir / f"dabai-{time.strftime('%Y%m%d')}.log"
+        fh = logging.FileHandler(path, encoding="utf-8")
+        fh.setFormatter(logging.Formatter(_LOG_FMT))
+        logging.getLogger().addHandler(fh)
+        return str(path)
+    except Exception:
+        return None
+
+
+_LOG_FILE = _attach_file_log()
 logger = logging.getLogger("server")
 
 BASE_DIR = Path(__file__).parent.resolve()
@@ -136,6 +162,60 @@ AUDIO_DIR.mkdir(exist_ok=True)
 MODELS_DIR.mkdir(exist_ok=True)
 BACKGROUNDS_DIR.mkdir(exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _local_warm_conf() -> dict:
+    """settings.json → local_model：预热保活配置。
+
+    warm=false 整体关闭；renew_minutes<=0 表示只预热不续保（过期后靠下一轮真实对话自己加载）。
+    """
+    try:
+        conf = _load_settings().get("local_model")
+    except Exception:
+        conf = None
+    if not isinstance(conf, dict):
+        conf = {}
+    try:
+        renew = int(conf.get("renew_minutes", 20))
+    except (TypeError, ValueError):
+        renew = 20
+    return {"enabled": bool(conf.get("warm", True)),
+            "keep_alive": str(conf.get("keep_alive") or local_warm.DEFAULT_KEEP_ALIVE).strip(),
+            "renew_minutes": renew}
+
+
+def _warm_active_local(force: bool = False) -> bool:
+    """激活供应商是本地 Ollama 时，后台把权重读进显存。返回是否真的发起了预热。"""
+    conf = _local_warm_conf()
+    if not conf["enabled"]:
+        return False
+    try:
+        provider = _active_provider(_load_settings())
+    except Exception as e:
+        logger.warning(f"[LocalWarm] 读取激活供应商失败: {e}")
+        return False
+    if not local_warm.is_local_ollama(provider):
+        return False
+    return local_warm.warm_in_background(provider, keep_alive=conf["keep_alive"], force=force)
+
+
+async def _local_warm_loop():
+    """启动即预热，之后每 renew_minutes 续一次 keep_alive。
+
+    续保必须落在两轮对话之间：Ollama 按最后一次请求的时刻算过期时间，等用户开口那刻
+    再去加载，30~65 秒的等待已经发生了。
+    """
+    try:
+        await asyncio.to_thread(_warm_active_local, True)
+        while True:
+            mins = _local_warm_conf()["renew_minutes"]
+            await asyncio.sleep(max(60, mins * 60) if mins > 0 else 600)
+            if mins > 0:
+                await asyncio.to_thread(_warm_active_local, True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning(f"[LocalWarm] 保活循环退出: {e}")
 
 
 @asynccontextmanager
@@ -281,6 +361,13 @@ async def lifespan(app: FastAPI):
                     _plan_stall_interval())
     except Exception as e:
         logger.warning(f"[PlanStall] 启动失败: {e}")
+    # 本地模型预热保活：Ollama 空闲 5 分钟就把 27GB 权重卸出显存，下次开口先等 30~65 秒
+    # 读回来，用户看到的就是「点了没反应」。启动即预热 + 按 settings.local_model 续保。
+    try:
+        asyncio.ensure_future(_local_warm_loop())
+        logger.info("[LocalWarm] 本地模型预热保活已启动")
+    except Exception as e:
+        logger.warning(f"[LocalWarm] 启动失败: {e}")
 
     yield
 
@@ -718,6 +805,37 @@ def _session_uid(request: Optional[Request]) -> str:
     return ""
 
 
+def _session_dev(request: Optional[Request]) -> str:
+    """当前请求 cookie 里**签发**的设备 id；没有（局域网直连/老凭证）返回空串。
+
+    设备 id 在 token 里是被签名覆盖的，所以它说的是「这个凭证属于哪个端」，
+    而不是前端自己声称的哪个端 —— 伪造不了。
+    """
+    if request is None:
+        return ""
+    try:
+        cookies = request.cookies
+    except Exception:
+        return ""
+    for name in (SHARED_COOKIE, SESSION_COOKIE):
+        got = auth_core.verify_token_ex(cookies.get(name, ""))
+        if got:
+            return got[1]
+    return ""
+
+
+def _request_device(request: Optional[Request], payload: Optional[dict] = None) -> str:
+    """前端自己报的设备标识（登录时签进 token 用）：先请求头，后 body。"""
+    raw = ""
+    try:
+        raw = str(request.headers.get("x-device-id") or "") if request is not None else ""
+    except Exception:
+        raw = ""
+    if not raw:
+        raw = str((payload or {}).get("device_id") or "")
+    return auth_core.normalize_device(raw)
+
+
 def _uid_of(request: Optional[Request] = None, payload: Optional[dict] = None) -> str:
     """当前请求的用户身份：公网会话用户优先，否则回落单系统统一身份。
 
@@ -771,13 +889,17 @@ def _auth_exempt(path: str) -> bool:
     return path in _AUTH_EXEMPT or path.startswith(_AUTH_EXEMPT_PREFIX)
 
 
-def _set_session_cookie(resp: Response, uid: str, secure: bool = True) -> None:
+def _set_session_cookie(resp: Response, uid: str, secure: bool = True,
+                       device: str = "") -> None:
     """一个 token 下发两份 cookie：主域共享的 bp_sess + 本子域的 dabai_sid。
 
     两份内容一样，只是作用域不同 —— 前者让主站 / GitHub 登录一次全站通行，
     后者兼容统一之前就装在手机上的 App。
+
+    设备 id 签进 token 里：同一账号的每个端拿到不同凭证，服务端才能分清两个请求
+    来自两个端（并行执行、单端踢下线都靠它）。改不了也伪造不了——改了签名就不对。
     """
-    tok = auth_core.make_token(uid)
+    tok = auth_core.make_token(uid, device=device)
     resp.set_cookie(
         SESSION_COOKIE, tok,
         max_age=auth_core.TOKEN_TTL, httponly=True, samesite="lax",
@@ -811,6 +933,33 @@ class AuthGateMiddleware(BaseHTTPMiddleware):
 
 
 app.add_middleware(AuthGateMiddleware)
+
+
+class RequestLogMiddleware(BaseHTTPMiddleware):
+    """把慢请求和 4xx/5xx 记进日志。
+
+    "点了没反应"在服务端看起来往往是一个 200 但花了三秒；而前端报错时若服务端
+    没有任何访问日志，排查只能靠猜。只记异常与慢请求，正常快请求不刷屏。
+    """
+
+    SLOW_MS = 300
+
+    async def dispatch(self, request: Request, call_next):
+        t0 = time.perf_counter()
+        try:
+            resp = await call_next(request)
+        except Exception:
+            logger.exception("[req] %s %s 抛异常 %.0fms", request.method,
+                             request.url.path, (time.perf_counter() - t0) * 1000)
+            raise
+        ms = (time.perf_counter() - t0) * 1000
+        if resp.status_code >= 400 or ms >= self.SLOW_MS:
+            logger.warning("[req] %s %s %s %.0fms", resp.status_code,
+                           request.method, request.url.path, ms)
+        return resp
+
+
+app.add_middleware(RequestLogMiddleware)
 
 
 @app.get("/login")
@@ -935,7 +1084,8 @@ async def auth_register(payload: dict, request: Request):
             status = 403
         return JSONResponse({"error": e.msg, "code": e.code}, status_code=status)
     resp = JSONResponse({"ok": True, "user": user})
-    _set_session_cookie(resp, user["id"], secure=_client_is_https(request))
+    _set_session_cookie(resp, user["id"], secure=_client_is_https(request),
+                        device=_request_device(request, payload))
     logger.info(f"[Auth] 注册新用户 {user['name']} ({user['id']})")
     return resp
 
@@ -949,7 +1099,8 @@ async def auth_login(payload: dict, request: Request):
         status = 429 if e.code == "rate_limited" else 401
         return JSONResponse({"error": e.msg, "code": e.code}, status_code=status)
     resp = JSONResponse({"ok": True, "user": user})
-    _set_session_cookie(resp, user["id"], secure=_client_is_https(request))
+    _set_session_cookie(resp, user["id"], secure=_client_is_https(request),
+                        device=_request_device(request, payload))
     logger.info(f"[Auth] 登录 {user['name']} ({user['id']})")
     return resp
 
@@ -968,6 +1119,21 @@ async def auth_me(request: Request):
     if not uid:
         return JSONResponse({"error": "未登录", "code": "unauthorized"}, status_code=401)
     return {"ok": True, "user": auth_core.get_user(uid), "public": _is_public_request(request)}
+
+
+@app.get("/api/devices")
+async def device_list(request: Request):
+    """当前在线的端（同账号每个设备一个槽）：哪个端在跑任务一目了然。
+
+    只列当前身份自己的槽 —— 别人的端跟你不相干，也不该泄露。`busy` 就是
+    该端此刻是否有活跃对话轮（并行执行时多个端会同时 busy）。
+    """
+    uid = _session_uid(request) or _unified_user_id()
+    items = []
+    for slot in manager.slots(uid):
+        dev = slot.split("@", 1)[1] if "@" in slot else ""
+        items.append({"device": dev, "slot": slot, "busy": _turn_is_alive(slot)})
+    return {"ok": True, "uid": uid, "count": len(items), "devices": items}
 
 
 def _is_admin_request(request: Request) -> bool:
@@ -1256,11 +1422,43 @@ async def get_edge_voices() -> list:
     return _edge_voices_cache
 
 
+def _tts_sanitize_edge_text(text: str) -> str:
+    """把任意回复清洗成 Edge TTS 能稳定合成的文本。
+
+    Edge TTS 对纯表情、控制字符和部分符号会返回 "No audio received"。
+    这不是后台崩溃，而是该句没有可朗读内容；提前清掉这些字符，既少一次网络请求，
+    也避免整轮回复因为一个表情分片连续失败。
+    """
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    out = []
+    for ch in s:
+        cp = ord(ch)
+        cat = unicodedata.category(ch)
+        # 表情、变体选择符、零宽连接符和无宽度空白：保留只会让合成器返回空音频。
+        if (0x1F000 <= cp <= 0x1FAFF or 0x2600 <= cp <= 0x27BF
+                or 0xFE00 <= cp <= 0xFE0F or ch in "\u200b\u200c\u200d\u2060\ufeff"):
+            out.append(" ")
+            continue
+        if ch in "\r\n\t":
+            out.append(" ")
+            continue
+        if cat.startswith("C"):
+            continue
+        out.append(ch)
+    s = "".join(out)
+    s = re.sub(r"[*_`#>\-\[\]\(\)|!~]", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    # 只剩标点/符号的句子没有合成价值，直接判空，不发无意义请求。
+    if not re.search(r"[0-9A-Za-z\u3400-\u9fff]", s):
+        return ""
+    return s[:1200]
+
+
 async def generate_tts_edge(text: str, voice: str, rate: str):
     """edge_tts 在线合成 mp3，返回 (audio_bytes, mime_type) 或 None。
 
     音频数据直接返回，不保留持久文件。"""
-    clean = re.sub(r"[*_`#>\-\[\]\(\)]", "", text).strip()
+    clean = _tts_sanitize_edge_text(text)
     if not clean:
         return None
     # 空音色兜底（卡片应用/历史配置可能写入空串，导致 Invalid voice）
@@ -1273,6 +1471,8 @@ async def generate_tts_edge(text: str, voice: str, rate: str):
         communicate = edge_tts.Communicate(clean, voice, rate=rate, volume="+0%")
         await communicate.save(str(audio_path))
         data = audio_path.read_bytes()
+        if not data:
+            raise RuntimeError("Edge TTS 返回空音频")
         return (data, "audio/mpeg")
     finally:
         try:
@@ -1406,6 +1606,19 @@ async def generate_tts(text: str, uid: str = ""):
     """
     cfg = _effective_tts_config(uid)
     engine = cfg.get("engine", "edge_tts")
+    voice = (cfg.get("edge_voice") or "").strip() or DEFAULT_VOICE
+    rate = (cfg.get("edge_rate") or "").strip() or "+8%"
+
+    async def _edge_resilient():
+        """同句最多重试一次；高语速失败时退回默认语速，而不是同参数原地重放。"""
+        try:
+            return await generate_tts_edge(text, voice, rate)
+        except Exception:
+            if rate.strip() in ("", "+0%", "0%"):
+                raise
+            await asyncio.sleep(0.15)
+            return await generate_tts_edge(text, voice, "+0%")
+
     try:
         if engine == "gpt_sovits":
             return await asyncio.to_thread(
@@ -1423,13 +1636,14 @@ async def generate_tts(text: str, uid: str = ""):
                 cfg.get("api_model", ""),
                 cfg.get("api_voice", ""),
             )
-        return await generate_tts_edge(text, cfg["edge_voice"], cfg["edge_rate"])
+        return await _edge_resilient()
     except Exception as e:
+        if engine == "edge_tts":
+            print(f"[TTS] edge_tts 失败: {e}")
+            return None
         print(f"[TTS] {engine} 失败，回退 edge_tts: {e}")
         try:
-            fallback_voice = (cfg.get("edge_voice") or "").strip() or DEFAULT_VOICE
-            fallback_rate = (cfg.get("edge_rate") or "").strip() or "+8%"
-            return await generate_tts_edge(text, fallback_voice, fallback_rate)
+            return await _edge_resilient()
         except Exception as e2:
             print(f"[TTS] edge_tts 也失败: {e2}")
             return None
@@ -1758,6 +1972,37 @@ def speech_to_text(wav_path: str) -> str:
             if any(k in msg for k in ("401", "403", "unauthorized", "invalid api key")):
                 break
     raise RuntimeError(f"语音识别失败: {last_err}")
+
+
+@app.post("/api/asr")
+async def asr_transcribe(request: Request):
+    """手机端自己录的 wav 送这里转文字（PocketVR 的对话按钮走这条路）。
+
+    为什么不走手机的系统 SpeechRecognizer：vivo ROM 只注册了自家
+    CopilotRecognitionService（isDefault=false，专供语音唤醒），第三方 app 调
+    startListening 后一个回调都不来——真机实测 11 秒零结果，只能被超时兜底。
+    这里改成「手机只管录 PCM，识别交给本机 STT」，链路短且模型可换。
+    """
+    body = await request.body()
+    if not body:
+        return JSONResponse({"error": "empty body"}, status_code=400)
+    if len(body) > 16 * 1024 * 1024:
+        return JSONResponse({"error": "audio too large"}, status_code=413)
+    fd, path = tempfile.mkstemp(prefix="pvr_asr_", suffix=".wav")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        loop = asyncio.get_running_loop()
+        text = await loop.run_in_executor(None, speech_to_text, path)
+        return {"text": text, "bytes": len(body)}
+    except Exception as e:
+        logger.warning(f"[ASR] 转写失败: {e}")
+        return JSONResponse({"error": str(e)}, status_code=500)
+    finally:
+        try:
+            os.unlink(path)
+        except Exception:
+            pass
 
 
 # ---------- ASR 幻觉 / 噪声结果过滤 ----------
@@ -3829,6 +4074,58 @@ def _save_settings(cfg: dict):
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 
 
+async def _reload_agents_for_uid(uid: str, card_id: str = "") -> int:
+    """把该账号所有执行槽的 Agent 切到新卡片（模型/供应商 + 记忆空间），返回重载数。
+
+    `_shared_agents` 的 key 是执行槽（`uid@设备`），对话轮取的是槽实例；
+    只 reload 无 slot 的 `uid` 那份，等于改了一个没人用的实例——
+    卡片里换了模型却「保存后没反应」就是这么来的。
+    """
+    uid = str(uid or "")
+    if not uid:
+        return 0
+    n = 0
+    for key, ag in list(_shared_agents.items()):
+        if key != uid and not key.startswith(f"{uid}@"):
+            continue
+        try:
+            await ag.reload_llm_config()
+            if card_id:
+                await ag.set_role_card_namespace(card_id)
+            else:
+                await ag.sync_memory_namespace()
+            n += 1
+        except Exception as e:
+            logger.warning(f"热重载 Agent 配置失败（{key}）: {e}")
+    return n
+
+
+async def _reload_agents_using_card(card_id: str, bind_namespace: bool = False) -> int:
+    """把正在使用这张卡片的实例全部切到最新配置，返回重载数。
+
+    目标集合由 role_card_users 指针决定，不信请求方自报的身份：卡片编辑接口
+    不一定带 user_id（局域网直连没有会话 cookie），按请求身份找实例会重载一个
+    没人用的副本，用户看到的是「保存成功但模型没换」。
+    """
+    card_id = str(card_id or "")
+    if not card_id:
+        return 0
+    n = 0
+    for key, ag in list(_shared_agents.items()):
+        uid = str(key).split("@", 1)[0]
+        try:
+            if active_role_card_id(uid) != card_id:
+                continue
+            await ag.reload_llm_config()
+            if bind_namespace:
+                await ag.set_role_card_namespace(card_id)
+            n += 1
+        except Exception as e:
+            logger.warning(f"热重载 Agent 配置失败（{key}）: {e}")
+    return n
+
+
+
 async def _reload_shared_agents() -> int:
     """热重载全部共享 Agent 的 LLM 客户端，切换/修改供应商即时生效。"""
     n = 0
@@ -4067,7 +4364,26 @@ async def llm_providers_activate(pid: str):
     _sync_llm_legacy_mirror(cfg, target)
     _save_settings(cfg)
     reloaded = await _reload_shared_agents()
+    _warm_active_local(force=True)
     return {"ok": True, "provider": _llm_provider_meta(target), "active_id": pid, "reloaded": reloaded}
+
+
+@app.get("/api/local/warm")
+async def local_warm_status():
+    """本地模型驻留状态：哪些在显存、何时过期（激活的不是本地供应商时 local=false）。"""
+    conf = _local_warm_conf()
+    provider = _active_provider(_load_settings())
+    if not local_warm.is_local_ollama(provider):
+        return {"ok": True, "local": False, **conf}
+    base = str(provider.get("base_url") or "")
+    return {"ok": True, "local": True, "model": provider.get("default_model"),
+            "loaded": await asyncio.to_thread(local_warm.loaded_models, base), **conf}
+
+
+@app.post("/api/local/warm")
+async def local_warm_now():
+    """手动触发一次预热（换了模型不想等下一轮对话）。"""
+    return {"ok": True, "fired": await asyncio.to_thread(_warm_active_local, True)}
 
 
 @app.post("/api/llm/providers/test")
@@ -4586,6 +4902,8 @@ async def character_cards_create(payload: dict):
         "model_url": payload.get("model_url", ""),
         "model_name": payload.get("model_name", ""),
         "system_prompt": payload.get("system_prompt", ""),
+        "wake_word": (payload.get("wake_word") or "").strip(),
+        "wake_enabled": bool(payload.get("wake_enabled", True)),
         "tts": _normalize_card_tts(payload.get("tts", {})),
         "tools": _normalize_card_tools(payload.get("tools", {})),
         "animations": _normalize_card_animations(payload.get("animations")),
@@ -4599,7 +4917,7 @@ async def character_cards_create(payload: dict):
 
 
 @app.put("/api/character_cards/{card_id}")
-async def character_cards_update(card_id: str, payload: dict):
+async def character_cards_update(card_id: str, payload: dict, request: Request):
     """更新角色卡片（局部字段）。"""
     cards = _load_character_cards()
     for card in cards:
@@ -4617,6 +4935,10 @@ async def character_cards_update(card_id: str, payload: dict):
             card["model_name"] = payload.get("model_name", "")
         if "system_prompt" in payload:
             card["system_prompt"] = payload.get("system_prompt", "")
+        if "wake_word" in payload:
+            card["wake_word"] = (payload.get("wake_word") or "").strip()
+        if "wake_enabled" in payload:
+            card["wake_enabled"] = bool(payload.get("wake_enabled"))
         if "tts" in payload:
             card["tts"] = _normalize_card_tts({**card.get("tts", {}), **payload["tts"]})
         if "tools" in payload:
@@ -4626,7 +4948,19 @@ async def character_cards_update(card_id: str, payload: dict):
         if "llm" in payload:
             card["llm"] = _normalize_card_llm({**card.get("llm", {}), **payload["llm"]})
         _save_character_cards(cards)
-        return {"ok": True, "card": card}
+        # 改的正是当前生效那张 → 立刻按新配置重建客户端。目标集合按「谁在用这张卡」
+        # 算，不按请求方自报的身份算：编辑接口不一定带 user_id，信它会重载一个没人
+        # 用的副本，用户看到的是「保存成功了但模型没换」。
+        reloaded = 0
+        try:
+            reloaded = await _reload_agents_using_card(card_id, bind_namespace=True)
+            if reloaded:
+                logger.info(f"卡片保存后热更新: {card_id} 重载 {reloaded} 个实例")
+            else:
+                logger.info(f"卡片保存后无需热更新: {card_id} 当前没有实例在用")
+        except Exception as e:
+            logger.warning(f"卡片保存后热更新失败: {e}")
+        return {"ok": True, "card": card, "reloaded": reloaded}
     raise HTTPException(404, "卡片不存在")
 
 
@@ -4705,8 +5039,9 @@ async def character_cards_apply(card_id: str, request: Request):
     session_id = None
     try:
         agent = await get_shared_agent(uid)
-        await agent.reload_llm_config()
         session_id = await agent.set_role_card_namespace(card_id)
+        n = await _reload_agents_for_uid(uid, card_id)
+        logger.info(f"角色卡片热更新: uid={uid} 重载 {n} 个实例")
     except Exception as e:
         logger.warning(f"切换角色卡片记忆空间失败: {e}")
     logger.info(f"应用角色卡片: {card.get('name')} (uid={uid})")
@@ -5086,14 +5421,15 @@ async def rename_background(name: str, payload: dict):
 
 # ---------- 在线音乐（music_lib：搜索 / 解析 / 自建歌单） ----------
 @app.get("/api/music/search")
-def music_api_search(kw: str, limit: int = 8):
-    """聚合搜索在线歌曲（酷我+网易云）。返回结构化歌曲列表。"""
+def music_api_search(kw: str, limit: int = 8, source: str = ""):
+    """聚合搜索在线歌曲。source 可选 kuwo/netease/kugou/ximalaya，指定则只搜该源。"""
     kw = (kw or "").strip()
     if not kw:
         raise HTTPException(400, "缺少搜索词 kw")
     limit = max(1, min(int(limit), 30))
+    src = (source or "").strip().lower() or None
     try:
-        songs = music_lib.search_all(kw, limit)
+        songs = music_lib.search_all(kw, limit, source=src)
     except Exception as e:
         logger.error("music search failed: %s", e)
         raise HTTPException(502, f"搜索失败: {e}")
@@ -5101,20 +5437,28 @@ def music_api_search(kw: str, limit: int = 8):
 
 
 @app.get("/api/music/resolve")
-def music_api_resolve(source: str, song_id: str):
-    """解析单曲直链（供前端 <audio> 播放）。失败返回 ok=false。"""
+def music_api_resolve(source: str, song_id: str, title: str = "", artist: str = ""):
+    """解析单曲直链（供前端 <audio> 播放）。失败返回 ok=false。
+
+    title/artist 可选：给了才能在首选直链失效时按歌名换一条（酷狗/网易云单条失效率很高）。
+    """
     source = (source or "").strip().lower()
     sid = (song_id or "").strip()
-    if source not in ("kuwo", "netease") or not sid:
-        raise HTTPException(400, "参数错误：source=kuwo|netease, song_id 必填")
+    if source not in ("kuwo", "netease", "kugou", "ximalaya") or not sid:
+        raise HTTPException(400, "参数错误：source=kuwo|netease|kugou|ximalaya, song_id 必填")
     try:
-        url = music_lib.resolve(source, sid)
+        url, real = music_lib.resolve_with_fallback(
+            {"source": source, "id": sid, "name": title, "artists": artist})
     except Exception as e:
         logger.error("music resolve failed: %s", e)
-        url = None
+        url, real = None, None
     if not url:
         return {"ok": False, "error": "该歌曲暂时拿不到播放链接（可能 VIP/版权受限或已下架）"}
-    return {"ok": True, "url": url}
+    return {"ok": True, "url": url,
+            "source": (real or {}).get("source") or source,
+            "title": (real or {}).get("name") or title,
+            "artist": (real or {}).get("artists") or artist,
+            "switched": bool(real and real.get("id") and str(real["id"]) != sid)}
 
 
 @app.get("/api/music/boards")
@@ -5196,6 +5540,115 @@ def music_api_remove_song(pid: str, song_id: str, request: Request):
     if not music_lib.remove_song(pid, song_id, _store_uid(request)):
         raise HTTPException(404, "歌单不存在或歌曲不在歌单中")
     return {"ok": True, "removed": song_id}
+
+
+# ---------- 唤醒词（本机常驻，声音不出机器） ----------
+WAKE_WORD_KEY = "wake_word"
+WAKE_ENABLED_KEY = "wake_enabled"
+_wake_ready = False
+
+
+def _wake_setting_get() -> dict:
+    """落库的唤醒设置；settings.json 读不出来时按默认词、默认开启。"""
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    return {
+        "word": str(cfg.get(WAKE_WORD_KEY) or "").strip(),
+        "enabled": bool(cfg.get(WAKE_ENABLED_KEY, True)),
+    }
+
+
+def _wake_setting_set(word: str = "", enabled=None) -> None:
+    """原子写回 settings.json（写 .tmp 再 replace）；失败静默，绝不影响对话。"""
+    try:
+        path = BASE_DIR / "settings.json"
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if word:
+            cfg[WAKE_WORD_KEY] = word
+        if enabled is not None:
+            cfg[WAKE_ENABLED_KEY] = bool(enabled)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception as e:
+        logger.warning(f"[Wake] 唤醒词落库失败: {e}")
+
+
+def _wake_engine():
+    """常驻引擎；第一次取用时把落库的词灌进去（模型本身懒加载）。"""
+    global _wake_ready
+    import wake_word
+    eng = wake_word.get_engine()
+    if not _wake_ready:
+        _wake_ready = True
+        word = _wake_setting_get()["word"]
+        if word and word != eng.word:
+            eng.word = word
+    return eng
+
+
+def _wake_apply(word: str, persist: bool = True):
+    """切唤醒词：先验音素再重建 stream，念不出来的词当场拒绝。返回 (ok, 原因)。
+
+    persist=False 只切引擎不落库：切角色卡片时用的是这条路径——卡片是数据源，
+    不该因为某台设备换了张卡就把全机的唤醒词写进 settings.json。
+    """
+    import wake_word
+    word = (word or "").strip()
+    if not word:
+        return False, "唤醒词不能为空"
+    line, why = wake_word.word_to_keywords(word)
+    if not line:
+        return False, why or "这个词念不出来，换一个"
+    eng = _wake_engine()
+    eng.word = word
+    if persist:
+        _wake_setting_set(word=word)
+    return True, ""
+
+
+@app.get("/api/wake")
+async def wake_status():
+    """唤醒词诊断：当前词、音素串、命中次数、错误、落库开关。"""
+    try:
+        st = _wake_setting_get()
+        eng = _wake_engine()
+        avail, why = eng.available()
+        return {"ok": True, "enabled": st["enabled"], "available": avail,
+                "unavailable_reason": why, **eng.status()}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/wake")
+async def wake_config_set(payload: dict):
+    """保存唤醒词/开关到 settings.json，并立刻切到常驻引擎（下一句就生效）。"""
+    word = str(payload.get("word") or "").strip()
+    enabled = payload.get("enabled")
+    if word:
+        ok, why = _wake_apply(word)
+        if not ok:
+            return {"ok": False, "error": why}
+    if enabled is not None:
+        _wake_setting_set(enabled=bool(enabled))
+    st = _wake_setting_get()
+    logger.info(f"[Wake] 唤醒词已保存: '{st['word']}' 开关={st['enabled']}")
+    return {"ok": True, **st}
+
+
+@app.get("/api/wake/check")
+async def wake_check(word: str):
+    """中文词 → KWS 音素串；念不出来的词当场报错（卡片保存前校验用）。"""
+    try:
+        import wake_word
+        line, why = wake_word.word_to_keywords(word)
+        return {"ok": bool(line), "word": word, "phonemes": line or "", "error": why}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 # ---------- Agent & 记忆管理 API ----------
@@ -5413,21 +5866,102 @@ async def codex_task_kill(tid: str):
 
 
 # ---------- WebSocket ----------
+class _WSOutbox:
+    """单连接发送队列：把广播投递从智能体事件循环里剥出来。
+
+    旧版 `_BroadcastWS.send_json` 对每条连接串行 `await safe_send_json`，
+    一条半开连接写满发送缓冲就会卡住整轮任务（每条最长 5s）。现在投递只入队
+    （非阻塞），由独立协程按 FIFO 逐条发送；队列满说明客户端严重滞后，直接判死
+    断开，避免内存无限堆积。
+    """
+
+    MAX_PENDING = 512
+
+    def __init__(self, ws: WebSocket, owner):
+        self.ws = ws
+        self.owner = owner
+        self.closed = False
+        self.q: asyncio.Queue = asyncio.Queue()
+        self.task = asyncio.create_task(self._run())
+
+    def put(self, data: dict) -> bool:
+        if self.closed:
+            return False
+        if self.q.qsize() >= self.MAX_PENDING:
+            logger.warning("[WS] 发送队列积压 %d 条，判死连接", self.q.qsize())
+            self._fail()
+            return False
+        self.q.put_nowait(data)
+        return True
+
+    async def _run(self) -> None:
+        while not self.closed:
+            data = await self.q.get()
+            ok = await safe_send_json(self.ws, data)
+            if not ok:
+                self._fail()
+                return
+
+    def _fail(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.owner.disconnect(self.ws)
+        except Exception:
+            pass
+        try:
+            asyncio.create_task(self._close())
+        except RuntimeError:
+            pass
+
+    async def _close(self) -> None:
+        try:
+            await asyncio.wait_for(self.ws.close(), timeout=1.0)
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        self.closed = True
+        if self.task and not self.task.done():
+            self.task.cancel()
+
+
 class ConnectionManager:
     def __init__(self):
         self.active: List[WebSocket] = []
         # 连接 → 用户绑定：广播按 uid 定向投递，不同用户的流式回复/工具事件
         # 不再互串（set_user 时绑定，断连时解绑）
         self._uids: dict = {}
+        # 连接 → 发送队列：广播投递只入队，不在事件循环里同步等网络
+        self._outboxes: dict = {}
 
     async def connect(self, ws: WebSocket):
         await ws.accept()
         self.active.append(ws)
+        self._outboxes[id(ws)] = _WSOutbox(ws, self)
 
     def disconnect(self, ws: WebSocket):
         if ws in self.active:
             self.active.remove(ws)
         self._uids.pop(id(ws), None)
+        ob = self._outboxes.pop(id(ws), None)
+        if ob is not None:
+            ob.stop()
+
+    def enqueue(self, ws: WebSocket, data: dict) -> bool:
+        """异步投递一条消息：入队即返回，绝不等待网络。
+
+        未登记连接（测试桩/历史恢复路径）退化成一次性异步发送，仍不阻塞调用方。
+        """
+        ob = self._outboxes.get(id(ws))
+        if ob is not None:
+            return ob.put(data)
+        try:
+            asyncio.create_task(safe_send_json(ws, data))
+            return True
+        except RuntimeError:
+            return False
 
     def bind_user(self, ws: WebSocket, uid: str) -> None:
         if uid:
@@ -5438,6 +5972,22 @@ class ConnectionManager:
         if not uid:
             return list(self.active)
         return [w for w in self.active if self._uids.get(id(w)) == uid]
+
+    def slots(self, uid: str = "") -> List[str]:
+        """当前在线的执行槽（去重）：同账号在手机/电脑/平板上各算一个端。
+
+        槽形如 `u_xxx@d_abc`；老连接没报设备 id 时就是纯 uid。
+        """
+        pref = f"{uid}@" if uid else ""
+        seen: List[str] = []
+        for slot in self._uids.values():
+            if not slot:
+                continue
+            if uid and slot != uid and not slot.startswith(pref):
+                continue
+            if slot not in seen:
+                seen.append(slot)
+        return seen
 
 
 manager = ConnectionManager()
@@ -5471,6 +6021,29 @@ async def _get_resident_state() -> "WSState":
 _resume_inflight: set = set()
 
 
+def _is_ws_disconnect_error(exc: BaseException) -> bool:
+    """发送失败是否只是客户端已断开。
+
+    Starlette/ASGI 在页面刷新、手机切后台或网络切换后，常见的是 RuntimeError：
+    "Cannot call send once a close message has been sent" / "Unexpected ASGI message
+    websocket.send"。这是正常的连接生命周期，不是任务故障，不能按 warning 刷屏。
+    """
+    if isinstance(exc, (ConnectionError, BrokenPipeError, EOFError)):
+        return True
+    msg = str(exc or "").lower()
+    return any(token in msg for token in (
+        "close message has been sent",
+        "send once close",
+        'cannot call "send"',
+        "not connected",
+        "websocket.send",
+        "websocket.close",
+        "connection closed",
+        "client disconnected",
+        "unexpected asgi message",
+    ))
+
+
 async def safe_send_json(ws: WebSocket, data: dict) -> bool:
     """安全发送 WebSocket 消息；连接已关闭/客户端不在场时静默忽略（不刷日志）。"""
     try:
@@ -5494,8 +6067,15 @@ async def safe_send_json(ws: WebSocket, data: dict) -> bool:
         except Exception:
             pass
         return False
-    except (RuntimeError, Exception) as e:
-        logger.warning("[WS] 发送异常: %s, msg_type=%s", type(e).__name__, data.get("type"))
+    except Exception as e:
+        # 客户端一断，后台仍可能正好发完最后几条文本/音频。踢掉连接即可，
+        # 任务、工具执行与落库都继续；只有真正未知的发送错误才值得 warning。
+        manager.disconnect(ws)
+        if _is_ws_disconnect_error(e):
+            logger.debug("[WS] 客户端已断开，停止投递: msg_type=%s", data.get("type"))
+        else:
+            logger.warning("[WS] 发送失败: %s: %s, msg_type=%s",
+                           type(e).__name__, e, data.get("type"))
         return False
 
 
@@ -5523,36 +6103,52 @@ class _ActiveTurn:
         self.done = False
 
 
-# 活跃对话轮按 uid 分槽：每个用户各跑各的轮，互不打断、互不接管
+# 活跃对话轮按执行槽分槽：同一账号的每个端（手机/电脑/平板）各跑各的轮，
+# 互不打断、互不接管。没有设备标识时槽位就等于 uid —— 局域网直连的老连接、
+# CLI/脚本调用者走的都是这条，行为和加设备维度之前一模一样。
 _ACTIVE_TURNS: dict = {}
 
-# 当前轮所属用户（asyncio task 上下文隔离）：广播代理据此只投递给同 uid 的连接。
+# 当前轮所属执行槽（asyncio task 上下文隔离）：广播代理据此只投递给同槽的连接。
 # 每条 WS 连接一个 task，set_user 后该 task 及它派生的对话轮 task 都能读到。
 _TURN_UID: "contextvars.ContextVar[str]" = contextvars.ContextVar("dabai_turn_uid", default="")
 
 
-def _turn_of(uid: str = "") -> Optional["_ActiveTurn"]:
-    uid = uid or _TURN_UID.get()
-    return _ACTIVE_TURNS.get(uid) if uid else None
+def _slot_key(uid: str, device: str = "") -> str:
+    """执行槽标识：`uid@设备` —— 同账号多端并行时用它分活跃轮和广播投递。"""
+    uid = str(uid or "")
+    dev = auth_core.normalize_device(device)
+    return f"{uid}@{dev}" if (uid and dev) else uid
 
 
-def _turn_is_alive(uid: str = "") -> bool:
-    t = _turn_of(uid)
+def _slot_of_state(state) -> str:
+    """某个连接状态的执行槽；老 state（常驻/续跑/未绑定设备）退回纯 uid。"""
+    if state is None:
+        return ""
+    return getattr(state, "slot", "") or getattr(state, "user_id", "") or ""
+
+
+def _turn_of(slot: str = "") -> Optional["_ActiveTurn"]:
+    slot = slot or _TURN_UID.get()
+    return _ACTIVE_TURNS.get(slot) if slot else None
+
+
+def _turn_is_alive(slot: str = "") -> bool:
+    t = _turn_of(slot)
     return bool(t and not t.done and t.task and not t.task.done())
 
 
 def _register_active_turn(task, session_id, state, user_text, resume) -> None:
-    """登记新的活跃对话轮（同 uid 的旧轮会被新轮取代引用，由调用方先取消）。"""
+    """登记新的活跃对话轮（同一执行槽的旧轮会被新轮取代引用，由调用方先取消）。"""
     t = _ActiveTurn(task, session_id, state, user_text, resume)
-    uid = getattr(state, "user_id", "") or "default"
-    t.uid = uid
-    _ACTIVE_TURNS[uid] = t
+    slot = _slot_of_state(state) or "default"
+    t.uid = slot
+    _ACTIVE_TURNS[slot] = t
 
     def _clear(_t, _t_ref=t):
-        cur = _ACTIVE_TURNS.get(uid)
+        cur = _ACTIVE_TURNS.get(slot)
         if cur is _t_ref:
             cur.done = True
-            _ACTIVE_TURNS.pop(uid, None)
+            _ACTIVE_TURNS.pop(slot, None)
             _drain_queued_voice(cur)  # 工具轮跑完 → 补发排队中的语音输入
         elif cur is not None and _t_ref.pending_voice:
             # 旧轮被新输入取代（用户打字插话）：排队语音转交新轮，别丢用户的话
@@ -5561,9 +6157,12 @@ def _register_active_turn(task, session_id, state, user_text, resume) -> None:
     task.add_done_callback(_clear)
 
 
-def _cancel_active_turn(uid: str = "") -> bool:
-    """取消后台活跃对话轮（仅用户文字/语音输入、用户点中断时调用）。"""
-    t = _turn_of(uid)
+def _cancel_active_turn(slot: str = "") -> bool:
+    """取消后台活跃对话轮（仅用户文字/语音输入、用户点中断时调用）。
+
+    ⚠ 槽位粒度而非账号粒度：手机上按停止，绝不能把电脑上正在跑的任务一起掐掉。
+    """
+    t = _turn_of(slot)
     if not t or not t.task or t.task.done():
         return False
     try:
@@ -5604,7 +6203,7 @@ def _drain_queued_voice(t) -> None:
         return
     try:
         sid = state.new_session()
-        _TURN_UID.set(getattr(state, "user_id", "") or "")  # 补发轮同样只广播给本人
+        _TURN_UID.set(_slot_of_state(state))  # 补发轮同样只广播给本端
         state.active_task = asyncio.create_task(
             handle_user_message_stream(_BROADCAST_WS, text, history, sid, state,
                 current_model=state.current_model,
@@ -5629,11 +6228,13 @@ class _BroadcastWS:
         return WebSocketState.CONNECTED  # 真实连接状态由 safe_send_json 逐个过滤
 
     async def send_json(self, data: dict) -> bool:
+        # 只入队、不等网络：队列由每条连接自己的发送协程消费（见 _WSOutbox）。
+        # 这样半开/慢客户端最多拖慢它自己，不会卡住智能体的工具循环。
         sent = False
         uid = _TURN_UID.get()
         for w in manager.targets(uid):
             try:
-                if await safe_send_json(w, data):
+                if manager.enqueue(w, data):
                     sent = True
             except Exception:
                 continue
@@ -5842,8 +6443,11 @@ def _ws_owns(worker_ws, ws) -> bool:
     return worker_ws is ws or worker_ws is _BROADCAST_WS
 
 
-# 全局 Agent 实例（所有连接共享，按 user_id 区分记忆；游戏/非游戏模式共用同一实例）
-_shared_agents: dict[str, AIAgent] = {}
+# 全局 Agent 实例池：按执行槽（uid@设备）各一份 —— 同账号手机/电脑并行跑任务时，
+# agent.memory.session_id 是实例级可变状态，共用一份会互相覆盖导致串线（见 _run_chat_turn
+# 里 `agent.memory.session_id = state.chat_session_id`）。会话管理类调用不传 slot，
+# 仍按账号共用一份，行为和加设备维度之前一致。
+_shared_agents: "OrderedDict[str, AIAgent]" = OrderedDict()
 _agent_lock = asyncio.Lock()
 
 # ── 单系统模式：一个服务器 = 一套状态 ──────────────────────────────
@@ -5885,16 +6489,58 @@ async def _ensure_global_history(uid: str = "") -> list:
     return _global_history[uid]
 
 
-async def get_shared_agent(user_id: str = "default") -> AIAgent:
-    """获取或创建共享 Agent 实例。"""
-    if user_id not in _shared_agents:
-        async with _agent_lock:
-            if user_id not in _shared_agents:
-                agent = AIAgent(user_id=user_id)
-                await agent.initialize()
-                _shared_agents[user_id] = agent
-                logger.info(f"创建 Agent: user_id={user_id}")
-    return _shared_agents[user_id]
+def _agent_pool_max() -> int:
+    """实例池上限（settings.json -> agent.max_agent_instances，默认 12）。"""
+    try:
+        v = (_load_settings().get("agent", {}) or {}).get("max_agent_instances")
+        return max(1, min(64, int(v)))
+    except Exception:
+        return 12
+
+
+async def _evict_agents(protect: str = "") -> None:
+    """超限时回收最久未用的实例。正在跑对话轮的实例不动——宁可暂时超限，也不掐掉任务。"""
+    cap = _agent_pool_max()
+    while len(_shared_agents) > cap:
+        victim = ""
+        for key in _shared_agents:
+            if key != protect and not _turn_is_alive(key):
+                victim = key
+                break
+        if not victim:
+            return
+        ag = _shared_agents.pop(victim, None)
+        logger.info("[AgentPool] 回收实例 %s（上限 %s）", victim, cap)
+        if ag is not None:
+            try:
+                await ag.shutdown()
+            except Exception as e:
+                logger.warning("[AgentPool] 回收 %s 清理失败（忽略）: %s", victim, e)
+
+
+async def get_shared_agent(user_id: str = "default", slot: str = "") -> AIAgent:
+    """获取或创建共享 Agent 实例。
+
+    slot 是执行槽（`uid@设备`）：传了就按端隔离实例，多端并行各跑各的会话；
+    不传就退回按账号共用，会话管理、CLI/脚本调用走的都是这条（旧行为不变）。
+    """
+    key = slot or user_id
+    agent = _shared_agents.get(key)
+    if agent is not None:
+        _shared_agents.move_to_end(key)
+        return agent
+    async with _agent_lock:
+        agent = _shared_agents.get(key)
+        if agent is not None:
+            _shared_agents.move_to_end(key)
+            return agent
+        agent = AIAgent(user_id=user_id)  # 记忆/权限仍按真账号，只有实例按端隔离
+        await agent.initialize()
+        _shared_agents[key] = agent
+        # 先插入再回收：插入前 len 还没超限，提前判等于永远收不掉（回收逻辑按 len > cap 触发）
+        await _evict_agents(protect=key)
+        logger.info("[AgentPool] 创建 Agent: key=%s（池 %s 个）", key, len(_shared_agents))
+        return agent
 
 
 # 全局奖励记忆库（LLM-as-policy 用，跨连接共享）
@@ -5910,16 +6556,50 @@ def get_reward_memory() -> RewardMemory:
     return _shared_reward_memory
 
 
+# 工具结果预览长度：只推前 400 字符，完整文本留在内存里按需拉取。
+# 之前每条约 2000 字符，长任务里 tool_call_result 是 WS 流量的大头；现在
+# 前端默认只看摘要，点「查看全文」再走 /api/tool-result/{id}。
+_TOOL_RESULT_PREVIEW_CHARS = 400
+_TOOL_RESULT_STORE_CHARS = 200_000
+_TOOL_RESULT_STORE_MAX = 200
+_TOOL_RESULT_STORE: "OrderedDict[str, str]" = OrderedDict()
+
+
+def _remember_tool_result(result: str) -> str:
+    """把完整工具结果留在内存环形表里，返回不可猜测的短 id。
+
+    只保留最近 200 条（单条最多 20 万字符）：长任务下工具结果是内存大头，
+    这里只做「刚发生过、用户可能马上要看」的窗口，过期即丢。
+    """
+    rid = os.urandom(8).hex()
+    text = str(result)
+    if len(text) > _TOOL_RESULT_STORE_CHARS:
+        text = text[:_TOOL_RESULT_STORE_CHARS] + "\n…（结果过大，已截断）"
+    _TOOL_RESULT_STORE[rid] = text
+    _TOOL_RESULT_STORE.move_to_end(rid)
+    while len(_TOOL_RESULT_STORE) > _TOOL_RESULT_STORE_MAX:
+        _TOOL_RESULT_STORE.popitem(last=False)
+    return rid
+
+
+@app.get("/api/tool-result/{rid}")
+async def get_tool_result(rid: str):
+    """按需拉取一条工具结果的完整文本（id 由 tool_call_result 事件下发）。"""
+    text = _TOOL_RESULT_STORE.get(str(rid or ""))
+    if text is None:
+        raise HTTPException(status_code=404, detail="结果已过期，请重新执行该工具")
+    return {"id": rid, "result": text, "chars": len(text)}
+
+
 def _tool_result_preview(result: str) -> str:
     """工具结果的前端展示文本：特殊标记 JSON 转成一句话摘要（避免把完整任务 JSON
-    刷进聊天面板），普通结果保留前 2000 字符（与 agent.py 的截断上限对齐，
-    前端工具链卡片默认折叠为一行摘要，点击展开才显示完整文本，不会刷屏）。"""
+    刷进聊天面板），普通结果保留前 400 字符；完整文本另发 result_id 按需拉取。"""
     try:
         r = json.loads(result)
     except (json.JSONDecodeError, TypeError):
-        return result[:2000]
+        return result[:_TOOL_RESULT_PREVIEW_CHARS]
     if not isinstance(r, dict):
-        return result[:2000]
+        return result[:_TOOL_RESULT_PREVIEW_CHARS]
     if r.get("__screen_command__"):
         return f"已执行屏幕命令：{r.get('tool')} {str(r.get('args'))[:200]}"
     if r.get("__dsh_bridge__"):
@@ -5945,7 +6625,7 @@ def _tool_result_preview(result: str) -> str:
             return f"已下发 {len(workers)} 个子智能体并行执行：{names}"
         task_tail = str(r.get("task") or "")[:120]
         return f"已下发子智能体执行任务：{task_tail}"
-    return result[:2000]
+    return result[:_TOOL_RESULT_PREVIEW_CHARS]
 
 
 # ============================================================
@@ -6016,7 +6696,8 @@ async def _spawn_one_sub_agent(ws: WebSocket, state, r: dict) -> None:
             ws, state, task, title=title,
             extra={"note": note,
                    "horizon": str(r.get("horizon") or ""),
-                   "mandate_readonly": bool(r.get("mandate_readonly"))},
+                   "mandate_readonly": bool(r.get("mandate_readonly")),
+                   "contract": r.get("contract") if isinstance(r.get("contract"), dict) else {}},
             profile=profile,
         )
         if getattr(worker, "status", "") == "error":
@@ -6242,7 +6923,11 @@ class WSState:
         self.current_session: Optional[str] = None   # 当前活跃回复 session_id
         self.cancelled: set = set()                  # 已取消的回复 session_id 集合
         self.active_task: Optional[asyncio.Task] = None  # 当前活跃回复 task
-        self.user_id: str = "default"                # 用户标识
+        self.user_id: str = "default"                # 用户身份：权限/记忆/配额都认它
+        # 执行槽（身份@设备）：活跃轮与广播投递按它分，同账号每个端各跑各的。
+        # 空串 = 未绑定设备，此时退回 user_id（单端时代的老行为）。
+        self.device: str = ""
+        self.slot: str = ""
         self.chat_session_id: Optional[str] = None   # 当前对话会话 ID（持久化用）
         self.current_model: Optional[str] = None     # 当前使用的角色模型名
         self.current_background: Optional[str] = None  # 当前使用的背景场景名
@@ -6596,8 +7281,9 @@ async def handle_user_message_stream(ws: WebSocket, user_text: str, history: lis
         })
 
     try:
-        # 统一使用共享 Agent
-        agent = await get_shared_agent(state.user_id)
+        # 统一使用共享 Agent；按执行槽取实例 —— 手机和电脑同时跑任务时各用各的
+        # agent.memory.session_id，不互相覆盖（会话内容仍落在同一账号的记忆空间里）
+        agent = await get_shared_agent(state.user_id, slot=_slot_of_state(state))
         if resume_checkpoint is not None:
             # 断点续跑：会话/上下文已固化在检查点中，直接续跑被打断的工具轮
             cp_sid = str(resume_checkpoint.get("session_id") or "")
@@ -6749,14 +7435,26 @@ async def handle_user_message_stream(ws: WebSocket, user_text: str, history: lis
                 pass
 
             elif isinstance(event, ToolCallResult):
-                await safe_send_json(ws, {
+                _preview = _tool_result_preview(event.result)
+                _payload = {
                     "type": "tool_call_result",
                     "session_id": session_id,
                     "tool_name": event.tool_name,
-                    "result": _tool_result_preview(event.result),
+                    "result": _preview,
                     "success": event.success,
                     "resume": is_resume,
-                })
+                }
+                # 普通结果被截断：完整文本留存，前端「查看全文」按 id 拉取。
+                # 协议类 JSON（屏幕指令/委派）的展示文本不是原文前缀，跳过，免得
+                # 把整包协议 JSON 也塞进结果表。
+                try:
+                    _full = event.result if isinstance(event.result, str) else ""
+                    if len(_full) > len(_preview) and _preview == _full[:len(_preview)]:
+                        _payload["result_id"] = _remember_tool_result(_full)
+                        _payload["result_chars"] = len(_full)
+                except Exception:
+                    pass
+                await safe_send_json(ws, _payload)
                 # 同一次工具结果被 5 个子系统消费（屏幕指令/DSH 桥接/委派/媒体看护/子智能体）。
                 # 只解析一次：非 JSON 结果（占绝大多数，如 shell 输出）直接跳过，
                 # 避免 5 处各自 json.loads 失败各写一条 warning（实测约 1.9 行/秒的日志噪音）。
@@ -6990,7 +7688,7 @@ async def _kickoff_response(ws: WebSocket, text: str, history: list, state: WSSt
     if proactive:
         if state.active_task is not None and not state.active_task.done():
             return False  # AI 正在说话，主动路径不得打断
-        if _turn_is_alive(state.user_id):
+        if _turn_is_alive(_slot_of_state(state)):
             return False  # 该用户的后台对话轮仍在执行（可能来自旧连接）：主动路径同样不得打断
         if not external_trigger:
             # 用户活跃窗口守卫：用户 1 分钟内有主动对话/回复 → 禁止主动说话，
@@ -7004,7 +7702,7 @@ async def _kickoff_response(ws: WebSocket, text: str, history: list, state: WSSt
     if not allow_interrupt:
         if state.active_task is not None and not state.active_task.done():
             return False  # AI正在说话，被动事件不得打断
-        if _turn_is_alive(state.user_id):
+        if _turn_is_alive(_slot_of_state(state)):
             return False  # 该用户的后台对话轮仍在执行：被动事件不得打断
         if time.time() - state.last_response_done < 3.0:
             return False  # 回复刚结束冷却期，被动事件不得打断
@@ -7015,7 +7713,7 @@ async def _kickoff_response(ws: WebSocket, text: str, history: list, state: WSSt
             return False
     # 取消正在进行的回复（如果有）——只有用户输入（allow_interrupt=True）可打断
     if allow_interrupt:
-        _cancel_active_turn(state.user_id)  # 取消该用户注册表中的活跃轮（含旧连接启动的）
+        _cancel_active_turn(_slot_of_state(state))  # 取消该用户注册表中的活跃轮（含旧连接启动的）
     state.cancel_current()
     if state.active_task and not state.active_task.done():
         state.active_task.cancel()
@@ -7079,7 +7777,8 @@ async def _kickoff_resume(ws, state, checkpoint: dict) -> bool:
         state = WSState()
     state.user_id = cp_user
     state.chat_session_id = cp_sid
-    _TURN_UID.set(cp_user)  # 恢复轮的事件只投递给该用户的连接
+    state.slot = _slot_key(cp_user, getattr(state, "device", ""))
+    _TURN_UID.set(state.slot)  # 恢复轮的事件只投递给该端
     _resume_inflight.add(cp_user)
 
     # sid 前置创建：注册活跃轮时即可携带（事件广播/重连接管都靠它）
@@ -7277,6 +7976,7 @@ async def websocket_endpoint(ws: WebSocket):
                 "anim_state",  # 前端动作状态上报（说话时大白知道自己的当前动作）
                 "interrupt", "rl_sync", "rl_decision",
                 "music_end", "music_stop", "video_stop",   # 媒体子智能体回报事件
+                "wake_audio", "wake_set", "wake_reset",     # 唤醒词监听（不是对 AI 说话）
             }
             _PERCEPTION_EVENTS = {
                 "environment_snapshot", "ai_behavior_result", "proactive",
@@ -7289,7 +7989,7 @@ async def websocket_endpoint(ws: WebSocket):
                     continue
                 # 后台活跃轮仍在执行（可能来自旧连接，页面刷新后新连接 state 为空）：
                 # 同样丢弃，保证只有用户文字/语音输入能打断
-                if _turn_is_alive(state.user_id):
+                if _turn_is_alive(_slot_of_state(state)):
                     continue
                 # AI刚说完：冷却期内丢弃，保证所有语音句段播放完
                 if time.time() - state.last_response_done < _RESPONSE_COOLDOWN:
@@ -7306,6 +8006,26 @@ async def websocket_endpoint(ws: WebSocket):
                     }
                 else:
                     state.current_anim = None
+                continue
+
+            # === 唤醒词：浏览器把 16k 单声道 PCM 喂给本机 KWS，命中就回推 ===
+            if mtype in ("wake_audio", "wake_set", "wake_reset"):
+                eng = _wake_engine()
+                if mtype == "wake_set":
+                    ok, why = _wake_apply(str(msg.get("word") or ""), persist=False)
+                    await safe_send_json(ws, {"type": "wake_status", "ok": ok,
+                                              "error": why, **eng.status()})
+                elif mtype == "wake_reset":
+                    eng.reset()
+                else:
+                    b64 = msg.get("pcm") or ""
+                    if b64:
+                        import numpy as _np
+                        raw = base64.b64decode(b64)
+                        hit = eng.feed(
+                            _np.frombuffer(raw, dtype="<i2").astype(_np.float32) / 32768.0)
+                        if hit:
+                            await safe_send_json(ws, {"type": "wake_hit", "keyword": hit})
                 continue
 
             # === 心跳 ===
@@ -7325,8 +8045,14 @@ async def websocket_endpoint(ws: WebSocket):
                     or str(msg.get("user_id") or "").strip()
                     or _unified_user_id()
                 )
-                manager.bind_user(ws, state.user_id)
-                _TURN_UID.set(state.user_id)
+                # 执行槽 = 身份@设备：前端每个端报一个持久化 device_id（localStorage），
+                # 公网登录用户优先认 token 里签发的设备 id（前端改不了）。
+                # 没有设备 id 时 slot 就等于 user_id，单端行为完全不变。
+                state.device = (auth_core.normalize_device(_session_dev(ws))
+                                or auth_core.normalize_device(msg.get("device_id") or ""))
+                state.slot = _slot_key(state.user_id, state.device)
+                manager.bind_user(ws, state.slot)
+                _TURN_UID.set(state.slot)
                 # 外部注入连接（CLI/外部工具）：不参与「最近活动连接」的竞争。
                 # 它随时会断开，抢走汇报通道会让定时任务/子智能体的汇报丢在
                 # 一条死连接上，网页端反而看不到。
@@ -7339,8 +8065,8 @@ async def websocket_endpoint(ws: WebSocket):
                     _front_conn["state"] = state
                     _last_chat_conn["ws"] = ws
                     _last_chat_conn["state"] = state
-                # 预初始化该用户的 Agent
-                agent = await get_shared_agent(state.user_id)
+                # 预初始化该端的 Agent（按执行槽隔离，多端各自开会话）
+                agent = await get_shared_agent(state.user_id, slot=_slot_of_state(state))
                 # 绑定当前活动角色卡片的记忆命名空间（角色卡片独立记忆空间）
                 if agent.memory:
                     await agent.sync_memory_namespace()
@@ -7357,8 +8083,8 @@ async def websocket_endpoint(ws: WebSocket):
                 # 页面刷新/断线重连：后台对话轮仍在执行 → 发送进度快照，
                 # 前端无缝接管回合气泡；后续事件经 _BroadcastWS 广播自然到达。
                 # 不再触发断点续跑，避免同一任务被重复执行（旧轮还在跑）。
-                if _turn_is_alive(state.user_id):
-                    t = _turn_of(state.user_id)
+                if _turn_is_alive(_slot_of_state(state)):
+                    t = _turn_of(_slot_of_state(state))
                     await safe_send_json(ws, {
                         "type": "turn_in_progress",
                         "session_id": t.session_id,
@@ -7663,7 +8389,7 @@ async def websocket_endpoint(ws: WebSocket):
                     })
                     continue
                 # 跨连接：后台注册表中的活跃轮（旧连接启动的）一并取消
-                _cancel_active_turn(state.user_id)
+                _cancel_active_turn(_slot_of_state(state))
                 state.cancel_current()
                 if state.active_task and not state.active_task.done():
                     state.active_task.cancel()
@@ -7728,11 +8454,11 @@ async def websocket_endpoint(ws: WebSocket):
                     coord.settle_forced(AgentChoice.AI_AGENT, unified)
                 except Exception as e:
                     logger.warning(f"RL强制路由记录失败: {e}")
-                _ai_busy = (_turn_is_alive(state.user_id)
+                _ai_busy = (_turn_is_alive(_slot_of_state(state))
                             or (state.active_task is not None
                                 and not state.active_task.done()))
                 if _ai_busy and _is_stop_word(text):
-                    _cancel_active_turn(state.user_id)
+                    _cancel_active_turn(_slot_of_state(state))
                     await safe_send_json(ws, {"type": "system_msg", "text": "⏹ 已停止"})
                     continue
                 if _ai_busy and ui_auto:
@@ -7887,13 +8613,13 @@ async def websocket_endpoint(ws: WebSocket):
                 #      （VAD 被环境噪音/随口一句话触发，曾把整轮工具任务掐掉）
                 # 例外：明确的停止词（「停止」「停」…）是急停指令，永远立即生效。
                 if _is_stop_word(text):
-                    _cancel_active_turn(state.user_id)
+                    _cancel_active_turn(_slot_of_state(state))
                     state.cancel_current()
                     if state.active_task and not state.active_task.done():
                         state.active_task.cancel()
                     await safe_send_json(ws, {"type": "system_msg", "text": "⏹ 已停止"})
                     continue
-                t_active = _turn_of(state.user_id)
+                t_active = _turn_of(_slot_of_state(state))
                 if t_active is not None and not t_active.done and t_active.tool_events:
                     t_active.pending_voice.append(text)
                     await safe_send_json(ws, {
@@ -7905,7 +8631,7 @@ async def websocket_endpoint(ws: WebSocket):
                 if not await _quota_gate(ws, state):
                     continue
                 # 语音转文字成功 = 用户输入：可打断当前轮（含旧连接启动的后台活跃轮）
-                _cancel_active_turn(state.user_id)
+                _cancel_active_turn(_slot_of_state(state))
                 state.cancel_current()
                 if state.active_task and not state.active_task.done():
                     state.active_task.cancel()
@@ -8965,7 +9691,9 @@ if __name__ == "__main__":
 
     def _run_server(port: int, ssl_certfile=None, ssl_keyfile=None):
         """起服务。用自建 sockets 而不是 uvicorn.run(host=...) —— 后者没法传 socket。"""
-        cfg = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="warning",
+        # access log 是「点了没反应」唯一的请求级线索：一行一个请求带状态码和耗时。
+        # 原来 log_level="warning" 把它压掉了，服务端看起来什么都没发生。
+        cfg = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="info",
                              ssl_certfile=ssl_certfile, ssl_keyfile=ssl_keyfile,
                              **_asgi_fast_extras())
         _socks = _listen_sockets(port)

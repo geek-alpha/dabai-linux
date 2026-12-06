@@ -308,6 +308,8 @@ export default (function init(App: AppKernel) {
     App.rcName.value = data.name || '';
     App.rcRoleName.value = data.role_name || '';
     App.rcUserName.value = data.user_name || '';
+    if (App.rcWakeWord) App.rcWakeWord.value = data.wake_word || '';
+    if (App.rcWakeEnabled) App.rcWakeEnabled.checked = data.wake_enabled !== false;
     App.rcSystemPrompt.value = data.system_prompt || '';
     // 模型
     if (data.model_url) {
@@ -893,6 +895,8 @@ export default (function init(App: AppKernel) {
       name: App.rcName.value.trim(),
       role_name: App.rcRoleName.value.trim(),
       user_name: App.rcUserName?.value.trim() || '',
+      wake_word: App.rcWakeWord?.value.trim() || '',
+      wake_enabled: App.rcWakeEnabled ? !!App.rcWakeEnabled.checked : true,
       model_url: App.rcModelSelect.value,
       model_name: App.rcModelSelect.selectedOptions[0]?.textContent || '',
       system_prompt: App.rcSystemPrompt.value.trim(),
@@ -996,6 +1000,9 @@ export default (function init(App: AppKernel) {
       if (App.setRoleAnimationConfig) {
         App.setRoleAnimationConfig(card.animations);
       }
+      // 1.6 唤醒词跟着卡片走：这台设备上叫它的词就是这张卡的词
+      if (App.wakeSetWord) App.wakeSetWord(card.wake_word || '', true);
+      if (App.wakeEnable) App.wakeEnable(card.wake_enabled !== false);
       // 2. 刷新 TTS 设置（后端已切换，同步前端弹窗状态）
       try {
         const ttsRes = await fetch('/api/tts/config');

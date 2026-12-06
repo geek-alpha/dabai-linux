@@ -1,0 +1,101 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":8,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  #stage{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script src="../../lib/glsl.js"></script>
+<script src="../../lib/engine.js"></script>
+<script src="../../lib/story.js"></script>
+<script>
+// 幕七 / 星尘 —— 那些被炸出去的东西，又聚回成一个盘。
+// 行星盘最关键的一道手艺是差速旋转：内圈转得比外圈快，
+// 纹理会被自己卷成螺旋臂。少了它，画面就是一个带洞的椭圆，一眼假。
+window.SCENE = {
+  frag: `
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 p = (fc - 0.5 * uRes) / uRes.y;
+  p = lensDistort(p, 0.045);
+
+  float t = uTime;
+  const float COSI = 0.320;                  // 视角很扁：几乎是侧看
+
+  vec2 disk = vec2(p.x, p.y / COSI);         // 盘平面坐标（等角投影近似）
+  float rp = length(disk);
+  float phi = atan(disk.y, disk.x);
+
+  // 差速旋转：角速度 ∝ r^-1.35，内快外慢，纹理被卷成螺旋。
+  // 系数从 0.55 提到 1.05：8 秒里得真的看得出内圈跑得比外圈快
+  float spin = phi + t * 1.05 / pow(max(rp, 0.050), 1.35);
+
+  // 盘的厚度沿半径变厚，才有"一张有厚度的盘"而不是一条贴纸
+  float thick = 0.012 + 0.045 * rp;
+  float flat_ = exp(-pow(p.y / thick, 2.0));
+
+  // 径向分布 + 两道环缝（这两道缝是行星盘最有辨识度的东西）。
+  // 内缘必须留出空腔，否则太阳会被自己的内盘糊成一根亮带
+  float prof = smoothstep(0.085, 0.175, rp) * smoothstep(0.620, 0.420, rp);
+  prof *= 1.0 - 0.94 * exp(-pow((rp - 0.285) * 14.0, 2.0));
+  prof *= 1.0 - 0.78 * exp(-pow((rp - 0.430) * 18.0, 2.0));
+
+  // 丝缕：在旋转后的盘坐标里采样，螺旋就自然长出来了
+  vec2 sc = vec2(cos(spin), sin(spin)) * rp * 7.0;
+  float n = warpedFbm(vec3(sc, rp * 3.0 - t * 0.10), 4, 1.70);
+  float dens = flat_ * prof * (0.35 + 1.15 * pow(clamp(n, 0.0, 1.0), 1.60));
+
+  // 色温分层：内盘被中心烤热（白蓝），外盘冷（暗红）
+  vec3 diskCol = mix(kelvin(8200.0), kelvin(2400.0), clamp(rp / 0.550, 0.0, 1.0));
+  float litInner = exp(-rp * 4.50);
+  vec3 col = diskCol * dens * (0.50 + 0.55 * litInner);
+
+  // 中心：太阳在最后一刻点燃
+  float ignite = smoothstep(3.40, 7.30, t);
+  float sun = smoothstep(0.030, 0.012, length(p));
+  col += kelvin(6400.0) * sun * (0.35 + 3.10 * ignite);
+  col += kelvin(4300.0) * exp(-rp * 6.5) * (0.06 + 0.45 * ignite);
+
+  // 暗尘埃带：斜穿过盘，给盘一点前后层次
+  float dustBand = exp(-pow((disk.y - disk.x * 0.22 + 0.02) * 5.5, 2.0)) * smoothstep(0.10, 0.30, rp);
+  col *= 1.0 - 0.55 * dustBand * (1.0 - 0.35 * ignite);
+
+  // 星野
+  vec2 sq = floor(fc * 0.62);
+  float h = hash12(sq);
+  col += kelvin(8600.0) * step(0.99860, h) * (0.3 + 0.7 * hash12(sq + 7.7)) * 0.32;
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.16,
+    bloom: 0.45,
+    ca: 0.0105,
+    vignette: 1.26,
+    grain: 0.015,
+    halation: 0.16,
+    threshold: 0.84,
+    knee: 0.30,
+    tint: [1.0, 0.988, 0.974]
+  },
+  onFrame(t) { window.STORY.tick(t); }
+};
+
+window.STORY.init([
+  { t0: 0.6, t1: 3.3, text: '尘埃再一次聚拢。' },
+  { t0: 3.6, t1: 6.1, text: '一个小小的盘，转了四十六亿年。' },
+  { t0: 6.4, t1: 8.0, text: '中心点燃——太阳。' }
+]);
+
+window.Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

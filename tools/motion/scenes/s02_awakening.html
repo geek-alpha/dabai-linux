@@ -1,0 +1,169 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":5,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<script src="../lib/glsl.js"></script>
+<script src="../lib/engine.js"></script>
+<script>
+// 镜头 02 / ORBIT —— 轨道环绕。相机绕熔核走约 55°，同时略微升高。
+// 星环方案试了九版都摊成一片雾（体积累积 + bloom 的固有毛病），
+// 最终选了最可靠的路子：冲突交给镜头运动，不交给新特效。
+window.SCENE = {
+  frag: `
+float easeInOut(float x){ return x*x*(3.0-2.0*x); }
+
+float coreSDF(vec3 p, float t){
+  vec3 q = p * vec3(1.0, 1.07, 0.96);
+  float d = length(q) - 0.66;
+  d += 0.086 * snoise3(p * 2.6 + vec3(0.0, t * 0.24, t * 0.10));
+  d += 0.024 * snoise3(p * 8.6 - vec3(t * 0.46, 0.0, 0.0));
+  return d;
+}
+
+float map(vec3 p, float t){ return coreSDF(p, t); }
+
+float crackMask(vec3 p, float t, float heat){
+  float n1 = fbm3(p * 6.4 + vec3(0.0, t * 0.18, 0.0), 4);
+  float n2 = fbm3(p * 14.5 - vec3(t * 0.10, 0.0, 0.0), 3);
+  float e1 = mix(22.0, 15.0, heat);
+  float e2 = mix(32.0, 23.0, heat);
+  float r1 = pow(clamp(1.0 - abs(n1 * 2.0 - 1.0), 0.0, 1.0), e1);
+  float r2 = pow(clamp(1.0 - abs(n2 * 2.0 - 1.0), 0.0, 1.0), e2);
+  return clamp(r1 * 1.15 + r2 * 0.60, 0.0, 1.0);
+}
+
+float intactShell(vec3 p, float heat){
+  float n1 = fbm3(p * 1.30 + vec3(11.3, 7.1, 3.7), 3);
+  float n2 = fbm3(p * 2.10 + vec3(3.3, 9.7, 1.1), 3);
+  float n3 = fbm3(p * 3.90 + vec3(7.7, 2.2, 5.5), 3);
+  float n = n1 * 0.54 + n2 * 0.31 + n3 * 0.15;
+  float thr = mix(0.50, 0.43, heat);
+  return smoothstep(thr, thr + 0.24, n);
+}
+
+// 吸积尘埃（沿用 01 验证过的形态）：近核薄环 + 域扭曲丝缕
+float density(vec3 p, float t){
+  float r = length(p.xz);
+  float ring = exp(-pow((r - 1.22) * 3.6, 2.0)) * 1.00
+             + exp(-pow((r - 1.85) * 3.0, 2.0)) * 0.50
+             + exp(-pow((r - 2.70) * 2.4, 2.0)) * 0.22;
+  ring *= exp(-pow(p.y * 3.4, 2.0));
+  float n = warpedFbm(p * 1.60 + vec3(0.0, t * 0.075, 0.0), 4, 1.55);
+  return ring * pow(clamp(n, 0.0, 1.0), 2.4) * 4.2;
+}
+
+vec3 coreNormal(vec3 p, float t){
+  vec2 e = vec2(0.0012, 0.0);
+  return normalize(vec3(
+    map(p + e.xyy, t) - map(p - e.xyy, t),
+    map(p + e.yxy, t) - map(p - e.yxy, t),
+    map(p + e.yyx, t) - map(p - e.yyx, t)));
+}
+
+vec3 shadeCore(vec3 p, vec3 n, vec3 rd, float t, float heat){
+  vec3 dn = vec3(snoise3(p * 21.0), snoise3(p * 21.0 + 17.3), snoise3(p * 21.0 + 41.7));
+  n = normalize(n + dn * 0.14);
+
+  vec3 rock = vec3(0.0015, 0.0010, 0.0009);
+  vec3 lava = kelvin(mix(1660.0, 1840.0, heat)) * mix(2.7, 2.9, heat);
+
+  float crack = crackMask(p, t, heat);
+  float intact = intactShell(p, heat);
+
+  vec3 col = rock;
+  col += lava * crack * intact;
+  col += kelvin(1300.0) * (0.05 + 0.18 * heat) * intact;
+
+  float rim = pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.5);
+  col += kelvin(7400.0) * rim * 0.06;
+
+  vec3 L = normalize(vec3(-0.5, 0.82, 0.42));
+  col += kelvin(3300.0) * 0.020 * max(dot(n, L), 0.0) * (0.1 + 0.9 * crack);
+  return col;
+}
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.05);
+
+  float prog = clamp(uTime / 5.0, 0.0, 1.0);
+  float e = easeInOut(prog);
+  float heat = smoothstep(0.2, 4.3, uTime);
+
+  // 轨道环绕：方位角 0 → 55°，半径略推近，机位渐高。
+  // 物体本身几乎不动，靠视差制造"正在绕行"的实感
+  float ang = mix(0.0, 0.96, e);
+  float rad = mix(4.30, 3.95, e);
+  vec3 ta = vec3(0.0, 0.02, 0.0);
+  vec3 ro = vec3(sin(ang) * rad, mix(0.18, 0.62, e), cos(ang) * rad);
+  ro.x += 0.035 * snoise3(vec3(0.0, 0.0, uTime * 0.58));
+  ro.y += 0.028 * snoise3(vec3(3.1, 1.0, uTime * 0.45));
+
+  // 环绕时相机轻微内倾，制造手持有追随的呼吸感
+  float roll = 0.030 * sin(ang * 1.7) + 0.008 * sin(uTime * 0.5);
+  uv = rot2(roll) * uv;
+
+  vec3 rd = rayDir(uv, ro, ta, 1.55);
+
+  float jitter = (hash12(fc + fract(uTime) * 91.7) - 0.5) * 0.06;
+
+  float td = max(jitter, 0.02);
+  float hit = -1.0;
+  float glow = 0.0;
+
+  for (int i = 0; i < 120; i++){
+    vec3 p = ro + rd * td;
+    float d = map(p, uTime);
+    if (d < 0.0008 * td){ hit = td; break; }
+    float den = density(p, uTime);
+    glow += den * (1.0 / (1.0 + 0.62 * td * td)) * 0.026;
+    td += max(d * 0.82, 0.006);
+    if (td > 12.0) break;
+  }
+
+  vec3 col = vec3(0.0);
+  if (hit > 0.0){
+    vec3 p = ro + rd * hit;
+    col = shadeCore(p, coreNormal(p, uTime), rd, uTime, heat);
+  }
+  col += kelvin(2150.0) * glow * 0.90;
+
+  // 恒星随视差移动：环绕镜头里，背景位移是"运动感"的主要来源
+  vec2 sq = floor(fc * 0.55 + vec2(ang * 46.0, 0.0));
+  float star = step(0.99968, hash12(sq + 7.31));
+  col += vec3(0.55, 0.68, 1.0) * star * mix(0.2, 1.0, hash12(sq));
+
+  float pulse = smoothstep(4.45, 4.95, uTime) * (1.0 - smoothstep(4.95, 5.0, uTime));
+  col += kelvin(2600.0) * pulse * 0.22 * pow(clamp(1.0 - length(uv) * 1.5, 0.0, 1.0), 2.0);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.40,
+    bloom: 0.40,
+    ca: 0.0088,
+    vignette: 1.12,
+    grain: 0.014,
+    halation: 0.28,
+    fade: 1.0,
+    threshold: 1.00,
+    knee: 0.28,
+    tint: [1.0, 0.990, 0.975]
+  }
+};
+
+Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

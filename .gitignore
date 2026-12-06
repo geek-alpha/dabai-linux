@@ -338,3 +338,25 @@ skills/lark/.device_code
 /_*.mp3
 /_*.err
 /pl_*.json
+
+# ── 推送前收口（2026-12-06）────────────────────────────────────────────
+# 判据同上一段：check-ignore 说「未忽略」、内容却是密钥或一次性产物。
+# temp_cfg.json 实测含 11 家厂商的真 key（含在用中的 opencode go），
+# 它和 temp_models/temp_rt/temp_rt2/temp_status 一样，是 UI 里导出/粘贴的配置快照。
+/temp_*.json
+# 浏览器探针的临时输出（Edge Preferences 快照 / 日志抓取）
+/setting
+/_lc*.txt
+/_lg.txt
+/nvdbg.txt
+/err.txt
+# AOSP 反编译探针产物
+/_aosp_tmp/
+/DisplayContent.java
+/DisplayInfo.java
+/LogicalDisplay.java
+/VirtualDisplayAdapter.java
+# 流程台账运行态：t000001-*.json 每跑一次就重写，不是源码
+/flow_ledger/
+# 回归与探针日志（*.log 已挡，剩下的 .txt 是同一批产物）
+/logs/

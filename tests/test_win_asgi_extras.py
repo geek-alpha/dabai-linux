@@ -46,10 +46,19 @@ def test_no_hardcoded_asgi_backend():
 
 
 def test_extras_passed_when_available():
-    """本机（Linux venv）两个加速项都在 → 参数照给，不许白白降级。"""
-    extras = _load_helper()()
-    assert extras.get("loop") == "uvloop", extras
-    assert extras.get("http") == "httptools", extras
+    """装得上就真给，装不上就不给 —— 两个方向都在本机真验。
+
+    uvloop 在 PyPI 上没有 Windows wheel，写死 `== "uvloop"` 只会把 Windows 判成失败，
+    盖住真正该守的东西：参数必须与可用性一致。
+    """
+    import importlib.util
+
+    available = {}
+    if importlib.util.find_spec("uvloop") is not None:
+        available["loop"] = "uvloop"
+    if importlib.util.find_spec("httptools") is not None:
+        available["http"] = "httptools"
+    assert _load_helper()() == available, available
 
 
 def test_extras_skipped_when_missing(monkeypatch):

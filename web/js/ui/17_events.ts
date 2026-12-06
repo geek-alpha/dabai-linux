@@ -396,12 +396,20 @@ export default (function init(App: AppKernel) {
     // 默认按住说话：不自动开启聆听，用户点「自动对话」按钮才进入持续聆听
     document.addEventListener('click', () => {
       App.ensureAudioCtx();
-      const savedMode = localStorage.getItem('dabai.voiceMode');
+      // 唤醒词开着时麦克风只归它：不恢复上次的「自动对话」，否则一开机就常听，
+      // 「每句话都要先叫一声」直接失效——用户看到的就是「没喊它也在听、还把话录进去」
+      const wakeOn = localStorage.getItem('dabai.wake') !== '0';
+      const savedMode = wakeOn ? null : localStorage.getItem('dabai.voiceMode');
       if (savedMode === 'auto') {
         App.setVoiceMode('auto');
       } else {
         App.voiceMode = 'press';
-        App.showToast('按住麦克风按钮说话即可');
+        if (wakeOn) {
+          const w = localStorage.getItem('dabai.wakeWord') || '大白';
+          App.showToast('说「' + w + '」叫我；想连续聊就点麦克风切自动对话');
+        } else {
+          App.showToast('按住麦克风按钮说话即可');
+        }
       }
     }, {
       once: true

@@ -51,6 +51,17 @@ _NON_TRANSIENT_HINTS = (
     "unsupported", "doesn't support",
 )
 
+# 服务端回 5xx 但说的是「你的请求体解析不了」：确定性失败，重发一万次同一结果
+_MALFORMED_HINTS = (
+    "failed to parse tool call arguments",
+    "failed to parse arguments",
+    "invalid tool call arguments",
+    # 本地 llama.cpp 的 Jinja 聊天模板拒绝非法消息布局（如非首位 system）：
+    # 模板在生成 prompt 前就 raise，同一份 messages 永远同一个 500。
+    "system message must be at the beginning",
+    "jinja exception",
+)
+
 # 4xx 里仍值得重试的：请求超时、冲突、限流（对齐 Anthropic SDK 的 _RETRYABLE_4XX）
 _RETRYABLE_4XX = frozenset({408, 409, 429})
 
@@ -151,6 +162,21 @@ def _is_opaque_400(e: BaseException) -> bool:
     return set(body) <= {"model"}
 
 
+def _is_malformed_request(e: BaseException) -> bool:
+    """5xx，但服务端指的是「这个请求体自己解析不了」——不是抖动，重试无意义。
+
+    2026-11-29：本地 llama.cpp 对历史里被截断的 tool_calls.arguments 回 500
+    "Failed to parse tool call arguments as JSON ... missing closing quote"，
+    而 retry_decision 把 5xx 一律当可重试，客户端于是重连 37 次、每次都撞同一堵墙，
+    用户看到的却是「网络波动」。5xx 里混着这种确定性失败，状态码不足以分类。
+    """
+    code = _status_code_of(e)
+    if code is None or code < 500:
+        return False
+    msg = (str(e) or "").lower()
+    return any(k in msg for k in _MALFORMED_HINTS)
+
+
 def retry_decision(e: BaseException) -> Optional[bool]:
     """异常本身能确定的「该不该重试」；确定不了返回 None。
 
@@ -172,6 +198,8 @@ def retry_decision(e: BaseException) -> Optional[bool]:
             return True
         if 400 <= code < 500:
             return code in _RETRYABLE_4XX
+        if _is_malformed_request(e):
+            return False
         return code >= 500
     return None
 

@@ -36,9 +36,13 @@ class _FakeState:
 class _FakeLogger:
     def __init__(self):
         self.warnings = []
+        self.debugs = []
 
     def warning(self, *a, **kw):
         self.warnings.append(a)
+
+    def debug(self, *a, **kw):
+        self.debugs.append(a)
 
 
 class _FakeManager:
@@ -71,12 +75,12 @@ class _FakeWS:
 def _load(timeout=0.05):
     src = (BASE / "server.py").read_text(encoding="utf-8", errors="replace")
     tree = ast.parse(src)
-    node = None
+    nodes = []
     for n in tree.body:
-        if isinstance(n, ast.AsyncFunctionDef) and n.name == "safe_send_json":
-            node = n
-            break
-    if node is None:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in (
+                "_is_ws_disconnect_error", "safe_send_json"):
+            nodes.append(n)
+    if len(nodes) != 2:
         pytest.skip("server.py 里 safe_send_json 结构变了（契约需重审）")
     manager = _FakeManager()
     logger = _FakeLogger()
@@ -88,7 +92,7 @@ def _load(timeout=0.05):
         "manager": manager,
         "_WS_SEND_TIMEOUT": timeout,
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(BASE / "server.py"), "exec"), ns)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(BASE / "server.py"), "exec"), ns)
     return ns["safe_send_json"], manager, logger
 
 
@@ -128,11 +132,11 @@ def test_none_ws_skipped_silently():
     assert logger.warnings == []
 
 
-def test_send_exception_keeps_connection():
-    """普通发送异常（连接刚断）不算半开：返回 False，但不从 active 里踢 —— 交给
-    端点自己的 finally 处理，避免把还活着的连接误杀。"""
+def test_send_after_close_is_dropped_without_warning_spam():
+    """连接刚断时 send 会抛 RuntimeError：踢掉连接，但按正常生命周期静默处理。"""
     send, manager, logger = _load()
     ws = _FakeWS(fail=RuntimeError("cannot call send once close"))
     assert asyncio.run(send(ws, {"type": "pong"})) is False
-    assert manager.dropped == []
-    assert logger.warnings
+    assert manager.dropped == [ws]
+    assert logger.warnings == []
+    assert logger.debugs

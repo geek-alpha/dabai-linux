@@ -308,6 +308,11 @@ def verify_package(tar_path: Path, manifest: Dict) -> List[str]:
 
 
 def main() -> int:
+    try:  # Windows 控制台默认 GBK，print ✔ 会 UnicodeEncodeError 崩；只加容错不改编码，否则按 locale 解码的调用方会失败
+        sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description="打包大白发行版")
     ap.add_argument("--root", default=str(ROOT_DEFAULT), help="仓库根目录")
     ap.add_argument("--out", default="", help="产物目录（默认 <root>/deploy/release/dist）")

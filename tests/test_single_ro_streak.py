@@ -69,7 +69,7 @@ def test_streak_accumulates_on_single_readonly():
     streak, names, hint = agent._single_ro_note(0, [], ["code_read"])
     assert (streak, names, hint) == (1, ["code_read"], False)
     streak, names, hint = agent._single_ro_note(streak, names, ["code_search"])
-    assert (streak, names, hint) == (2, ["code_read", "code_search"], False)
+    assert (streak, names, hint) == (2, ["code_read", "code_search"], True)
 
 
 def test_multi_tool_round_resets_streak():
@@ -80,6 +80,17 @@ def test_multi_tool_round_resets_streak():
 
 def test_single_writer_resets_streak():
     streak, names, hint = agent._single_ro_note(2, ["code_read"], ["code_edit"])
+    assert (streak, names, hint) == (0, [], False)
+
+
+def test_readonly_shell_rounds_are_detected_with_arguments():
+    """shell_run 是最高频工具，纯读命令不能被工具名一票否决。"""
+    args = [{"command": "git status --short"}]
+    streak, names, hint = agent._single_ro_note(1, ["shell_run"], ["shell_run"], args)
+    assert (streak, names, hint) == (2, ["shell_run", "shell_run"], True)
+    streak, names, hint = agent._single_ro_note(
+        2, ["shell_run", "shell_run"], ["shell_run"],
+        [{"command": "rm -f target.txt"}])
     assert (streak, names, hint) == (0, [], False)
 
 
@@ -97,15 +108,15 @@ def test_hint_fires_exactly_on_multiples_of_n():
         streak, names, armed = agent._single_ro_note(streak, names, ["code_read"])
         if armed:
             fired.append(i)
-    assert fired == [agent.SINGLE_RO_STREAK_N, agent.SINGLE_RO_STREAK_N * 2]
+    assert fired == [agent.SINGLE_RO_STREAK_N * i for i in range(1, 4)]
 
 
-def test_first_two_rounds_stay_silent():
-    """阈值必须真的起作用——第 1、2 轮就给提示等于噪声。"""
+def test_first_round_stays_silent_then_pushes_batching():
+    """单次只读无法证明下一轮还要串行；第二次仍单发才值得立即纠偏。"""
     streak, names, armed = agent._single_ro_note(0, [], ["code_read"])
     assert armed is False
     streak, names, armed = agent._single_ro_note(streak, names, ["code_read"])
-    assert armed is False
+    assert armed is True
 
 
 # ---------- 契约 4/5：提示文本与消费 ----------

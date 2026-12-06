@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":11.5,"fps":24,"size":"1440x1080"}'>
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="../../lib/film.js"></script>
+<script src="../../lib/figure.js"></script>
+<script>
+const cv = document.getElementById('c');
+const c = FILM.setup(cv, 24);
+const W = FILM.W, H = FILM.H;
+const P = FILM.PAL;
+
+const GY = 902;                          // 地面
+const WALL_X = 985;                       // 厂墙左缘
+const DOOR = { x0: 1108, x1: 1330, y0: 628 };
+
+const T_TITLE = 1.5;                      // 开场字幕卡
+const SHOT = 4.6;                         // 羊镜头长度
+
+// ---------- 布景 ----------
+
+function bg(ctx, warm) {
+  const g = ctx.createLinearGradient(0, 0, 0, GY);
+  g.addColorStop(0, '#d5cfc0');
+  g.addColorStop(0.62, P.paper);
+  g.addColorStop(1, '#cdc7b8');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, GY);
+
+  // 左上斜射的日光：工业烟尘里唯一还像自然的东西
+  const lit = ctx.createRadialGradient(300, 120, 40, 300, 120, 640);
+  lit.addColorStop(0, 'rgba(255,252,240,' + (0.5 + warm * 0.1).toFixed(3) + ')');
+  lit.addColorStop(1, 'rgba(255,252,240,0)');
+  ctx.fillStyle = lit;
+  ctx.fillRect(0, 0, W, GY);
+
+  // 地面
+  ctx.fillStyle = '#c2bcad';
+  ctx.fillRect(0, GY, W, H - GY);
+  ctx.strokeStyle = P.dark;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, GY);
+  ctx.lineTo(W, GY);
+  ctx.stroke();
+
+  // 工厂：一整块黑剪影压在右边，画面因此永远不平衡——这就是它的意思
+  ctx.fillStyle = '#2b2b29';
+  ctx.fillRect(WALL_X, 292, W - WALL_X, GY - 292);
+  // 墙上的窗（一排小方孔，越靠里越暗）
+  ctx.fillStyle = '#3d3d39';
+  for (let r = 0; r < 3; r++) {
+    for (let i = 0; i < 4; i++) {
+      ctx.fillRect(WALL_X + 34 + i * 112, 340 + r * 78, 62, 44);
+    }
+  }
+  // 烟囱与烟
+  ctx.fillStyle = '#232321';
+  ctx.fillRect(1186, 96, 96, 210);
+  ctx.fillRect(1176, 84, 116, 22);
+  const smoke = (t) => {
+    for (let i = 0; i < 7; i++) {
+      const ph = (t * 0.30 + i * 0.14) % 1;
+      const y = 84 - ph * 190;
+      const x = 1234 + Math.sin(ph * 5.2 + i) * 26 + ph * 74;
+      const r = 22 + ph * 62;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, 6.2832);
+      ctx.fillStyle = 'rgba(58,58,55,' + (0.30 * (1 - ph)).toFixed(3) + ')';
+      ctx.fill();
+    }
+  };
+  smoke(warm);
+
+  // 门洞：纯黑。人走进去不是被遮住，是被这片黑吃掉
+  ctx.fillStyle = P.ink;
+  ctx.fillRect(DOOR.x0, DOOR.y0, DOOR.x1 - DOOR.x0, GY - DOOR.y0);
+}
+
+function doorFrame(ctx) {
+  // 门框画在人物之后：浅色立柱在前，人就从柱后消失
+  ctx.strokeStyle = P.mid;
+  ctx.lineWidth = 9;
+  ctx.strokeRect(DOOR.x0, DOOR.y0, DOOR.x1 - DOOR.x0, GY - DOOR.y0);
+  ctx.strokeStyle = P.dark;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(DOOR.x0 + 12, DOOR.y0 + 12, DOOR.x1 - DOOR.x0 - 24, GY - DOOR.y0 - 12);
+}
+
+// ---------- 羊：栅栏与土路 ----------
+
+function fence(ctx) {
+  ctx.strokeStyle = P.ink;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 9; i++) {
+    const x = 210 + i * 96;
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.moveTo(x, GY - 6);
+    ctx.lineTo(x, GY - 150);
+    ctx.stroke();
+  }
+  // 两道横栏
+  for (const y of [GY - 118, GY - 62]) {
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(198, y);
+    ctx.lineTo(1040, y);
+    ctx.stroke();
+  }
+}
+
+function shotSheep(ctx, t) {
+  bg(ctx, 1);
+
+  // 羊群循环推进：镜头一开始路上就该是满的，
+  // 从画面外一个个走进来会让前两秒变成空镜头。
+  const SPAN = DOOR.x0 + 260;
+  fence(ctx);
+  for (let i = 0; i < 7; i++) {
+    const x = -260 + ((i * 192 + 152 * t * (1 + i * 0.011)) % SPAN);
+    if (x > DOOR.x0 - 10) continue;
+    FIG.drawSheep(ctx, x, GY - 2, 2.95, t * 2.3 + i * 0.19);
+  }
+  doorFrame(ctx);
+}
+
+// ---------- 人：同样的构图，换成工人 ----------
+
+function shotWorker(ctx, t) {
+  bg(ctx, 0);
+
+  // 路面的车辙
+  ctx.strokeStyle = '#aea89a';
+  ctx.lineWidth = 5;
+  for (const y of [GY + 46, GY + 104]) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+    ctx.stroke();
+  }
+
+  const SPAN = DOOR.x0 + 260;
+  for (let i = 0; i < 7; i++) {
+    // i*192 等距排队会读成阅兵；加一点确定性扰动才是“人流”
+    const x = -260 + ((i * 192 + Math.sin(i * 2.3) * 34 + 208 * t * (1 + i * 0.009)) % SPAN);
+    if (x > DOOR.x0 - 4) continue;
+    const pose = FIG.walk(t * 1.35, 2.6);
+    // 走路靠上下颠：正面视角里手臂前后摆根本看不出来，不颠就像在滑行
+    const bob = Math.abs(Math.sin(t * 1.35 * 2.6 * 6.2832 + i)) * 7;
+    Object.assign(pose, { x: x, y: GY - bob, s: 1.20 });
+    // 麻木而不是愤怒：眉毛平、眼半睁。一群在生气的人会偷走主角的戏
+    pose.headTilt = 0.10 + 0.05 * Math.sin(i * 2.1);
+    pose.brow = -0.10;
+    pose.eye = 0.7;
+    FIG.draw(ctx, pose);
+  }
+  doorFrame(ctx);
+}
+
+// ---------- 字幕卡 ----------
+
+function titleCard(ctx, t) {
+  ctx.fillStyle = '#07070a';
+  ctx.fillRect(0, 0, W, H);
+  const a = FILM.smooth(t / 0.30);
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.strokeStyle = 'rgba(226,220,204,0.50)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.ellipse(W / 2, H / 2, 520, 168, 0, 0, 6.2832);
+  ctx.stroke();
+  ctx.font = '40px "SimSun",serif';
+  ctx.fillStyle = 'rgba(230,224,210,0.95)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('每天早上，他们排队进城。', W / 2, H / 2);
+  ctx.restore();
+}
+
+// ---------- 时间轴 ----------
+
+function scene(ctx, t) {
+  if (t < T_TITLE) { titleCard(ctx, t); return; }
+  const lt = t - T_TITLE;
+  if (lt < SHOT) shotSheep(ctx, lt);
+  else shotWorker(ctx, lt - SHOT);
+}
+
+window.__seek = (ms) => {
+  const t = ms / 1000;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, W, H);
+  scene(c, t);
+  FILM.finish(t);
+};
+window.__seek(0);
+</script>
+</body>
+</html>

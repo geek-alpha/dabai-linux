@@ -620,7 +620,6 @@ export interface AppKernel {
   $: (id: string) => HTMLElement | null;
   canvas: HTMLCanvasElement | null;
   statusBadge: HTMLDivElement | null;
-  subtitle: HTMLDivElement | null;
   messagesEl: HTMLDivElement | null;
   scrollHint: HTMLDivElement | null;
   textInput: HTMLTextAreaElement | null;
@@ -1338,6 +1337,12 @@ export interface AppKernel {
   pickRecorderMime: () => string;
   MIC_CONSTRAINTS: MicConstraints;
   _acquireMicStream: () => Promise<{ stream: MediaStream; fresh: boolean }>;
+  /** 选定的麦克风 deviceId（空=跟随系统默认） */
+  getMicDeviceId: () => string;
+  setMicDeviceId: (id: string) => void;
+  listMicDevices: () => Promise<MediaDeviceInfo[]>;
+  listRealMics: () => Promise<MediaDeviceInfo[]>;
+  pickRealMic: () => Promise<MediaDeviceInfo | null>;
   startRecording: () => Promise<void>;
   stopRecording: (cancel?: boolean) => void;
   vadStream: MediaStream | null;
@@ -1381,7 +1386,8 @@ export interface AppKernel {
    *  供中央字幕显示。前端**不**维护「工具名 → 人话」映射表：工具是动态扩展的，
    *  映射表必然过期，新工具会落进兜底分支、变得不伦不类 */
   toolChainStart?: (toolName: string, args: any, toolDesc?: string) => void;
-  toolChainResult?: (toolName: string, result: any, success: boolean) => void;
+  toolChainResult?: (toolName: string, result: any, success: boolean,
+                     resultId?: string, resultChars?: number) => void;
   /** 工具执行心跳。⚠ elapsed 的单位是【秒】且为整数（后端 int() 截断过），
    *  前端消费时必须 ×1000 转毫秒——曾因直接当毫秒用，秒表每 5 秒被打回 0.0s */
   toolChainProgress?: (toolName: string, elapsed: number, message?: string) => void;
@@ -1879,8 +1885,10 @@ export interface AppKernel {
   applyClickWobble?: any;
   applyVrmRestPose?: any;
   autoLookTarget?: any;
+  blinkCurve?: any;
   blinkDuration?: any;
   blinkPhase?: any;
+  blinkShape?: any;
   blinkTimer?: any;
   blinkType?: any;
   calmSpringBones?: any;

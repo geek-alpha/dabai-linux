@@ -1,0 +1,110 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":8,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  #stage{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script src="../../lib/glsl.js"></script>
+<script src="../../lib/engine.js"></script>
+<script src="../../lib/story.js"></script>
+<script>
+// 幕五 / 熔炉 —— 恒星是一台分层工作的机器。
+// 这一幕不追求"像照片"，追求"看得懂"：洋葱一样的剖面，
+// 核心先亮，然后辐射层、对流层、表面依次点亮——旁白说"一层层熔炼"，画面就把层次一层层揭开。
+window.SCENE = {
+  frag: `
+float ridged(vec3 p, int oct){
+  float a = 0.5, s = 0.0, nrm = 0.0;
+  for (int i = 0; i < 8; i++){
+    if (i >= oct) break;
+    float v = 1.0 - abs(noise3(p) * 2.0 - 1.0);
+    s += a * v * v;
+    nrm += a;
+    p = ROT * p * 2.03;
+    a *= 0.5;
+  }
+  return s / max(nrm, 1e-5);
+}
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.040);
+
+  float t = uTime;
+  float r = length(uv);
+  float ang = atan(uv.y, uv.x);
+
+  float R = 0.315;
+  float rr = r / R;
+
+  // 层边界不是几何圆，是翻腾的：两层噪声让边界自己起伏，
+  // 圆滑的同心圆看起来像靶纸，起伏之后才是恒星
+  float wob = 0.055 * snoise3(vec3(ang * 2.6, rr * 3.0, t * 0.55))
+            + 0.024 * snoise3(vec3(ang * 6.5, rr * 7.0, t * 0.90));
+  float x = rr + wob;
+
+  float core = smoothstep(0.175, 0.140, x);
+  float rad  = smoothstep(0.470, 0.430, x) - core;
+  float conv = smoothstep(0.840, 0.800, x) - core - rad;
+  float surf = smoothstep(1.000, 0.965, x) - core - rad - conv;
+
+  // 一层层点亮：这是整幕的节奏，也是旁白的"熔炼"在画面上的对应
+  float a1 = smoothstep(0.35, 1.70, t);
+  float a2 = smoothstep(1.70, 3.10, t);
+  float a3 = smoothstep(3.10, 4.70, t);
+  float a4 = smoothstep(4.70, 6.30, t);
+
+  // 米粒组织必须细密：用低吞数时出来的是放射状木纹，一眼假
+  float gran = ridged(vec3(ang * 17.0, rr * 21.0, t * 0.60), 3);
+
+  vec3 col = kelvin(15500.0) * clamp(core, 0.0, 1.0) * (0.35 + 2.85 * a1);
+  col += kelvin(9800.0) * clamp(rad, 0.0, 1.0) * (0.05 + 1.05 * a2) * (0.72 + 0.38 * gran);
+  col += kelvin(4600.0) * clamp(conv, 0.0, 1.0) * (0.03 + 0.46 * a3) * (0.45 + 1.05 * gran);
+  col += kelvin(2600.0) * clamp(surf, 0.0, 1.0) * (0.02 + 0.20 * a4) * (0.50 + 0.95 * gran);
+
+  // 分层的可读性靠暗缝，不靠亮线：核已经吃曝了，亮线在它旁边根本看不见
+  float seams = exp(-pow((x - 0.175) * 52.0, 2.0))
+              + exp(-pow((x - 0.470) * 52.0, 2.0))
+              + exp(-pow((x - 0.840) * 52.0, 2.0));
+  col *= 1.0 - 0.55 * seams * smoothstep(0.9, 3.0, t);
+
+  // 球外：一层薄薄的日冕，把球托在黑底上
+  col += kelvin(4200.0) * exp(-max(rr - 1.0, 0.0) * 9.0) * 0.055
+       * smoothstep(1.0, 1.06, rr) * a4;
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.06,
+    bloom: 0.50,
+    ca: 0.0090,
+    vignette: 1.30,
+    grain: 0.014,
+    halation: 0.20,
+    threshold: 0.88,
+    knee: 0.30,
+    tint: [1.0, 0.986, 0.972]
+  },
+  onFrame(t) { window.STORY.tick(t); }
+};
+
+window.STORY.init([
+  { t0: 0.5, t1: 3.2, text: '它燃烧得狂暴而短暂。' },
+  { t0: 3.5, t1: 5.8, text: '核心一层层熔炼：氦、碳、氧、铁。' },
+  { t0: 6.1, t1: 8.0, text: '每一粒，都是往后一切的原料。' }
+]);
+
+window.Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

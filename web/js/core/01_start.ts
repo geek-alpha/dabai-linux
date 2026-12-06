@@ -5,7 +5,6 @@ export default (function init(App: AppKernel) {
   App.$ = (id: string) => document.getElementById(id);
   App.canvas = App.$('three-canvas') as HTMLCanvasElement | null;
   App.statusBadge = App.$('status-badge') as HTMLDivElement | null;
-  App.subtitle = App.$('subtitle') as HTMLDivElement | null;
   App.messagesEl = App.$('messages') as HTMLDivElement | null;
   App.scrollHint = App.$('scroll-hint') as HTMLDivElement | null;
   App.textInput = App.$('text-input') as HTMLTextAreaElement | null;
@@ -40,6 +39,8 @@ export default (function init(App: AppKernel) {
   App.rcName = App.$('rc-name') as HTMLInputElement | null;
 App.rcRoleName = App.$('rc-role-name') as HTMLInputElement | null;
   App.rcUserName = App.$('rc-user-name') as HTMLInputElement | null;
+  App.rcWakeWord = App.$('rc-wake-word') as HTMLInputElement | null;
+  App.rcWakeEnabled = App.$('rc-wake-enabled') as HTMLInputElement | null;
   App.rcModelSelect = App.$('rc-model-select') as HTMLSelectElement | null;
   App.rcModelUploadBtn = App.$('rc-model-upload-btn') as HTMLButtonElement | null;
   App.rcModelFileInput = App.$('rc-model-file-input') as HTMLInputElement | null;

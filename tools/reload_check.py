@@ -99,16 +99,20 @@ def _proc_start_linux() -> tuple:
 
 
 def _python_procs_windows() -> list:
-    """Windows 上运行中的 python 进程 [(pid, 启动时间戳, 命令行)]。
+    """Windows 上运行中的 python 进程 [(pid, ppid, 启动时间戳, 命令行)]。
 
     为什么要带命令行：光按进程名分不出哪个是 server（本机同时跑着测试、子智能体、
     工具脚本的 python）。旧实现取「第一个 python.exe」当服务进程，一旦别的 python
     排在前面，判定就认错进程。
+
+    为什么要带 ppid：自动重启是「先起子进程、旧进程再退场」，父子两个 server.py 会有
+    一段时间同时活着（实测 2026-11-25：20612 → 10348）。只数进程个数必然把这段过渡
+    态报成「两个服务并存」。
     """
     from datetime import datetime
 
     ps = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" | "
-          "ForEach-Object { \"$($_.ProcessId)|$($_.CreationDate.ToString('o'))|$($_.CommandLine)\" }")
+          "ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.CreationDate.ToString('o'))|$($_.CommandLine)\" }")
     try:
         # errors=replace：PowerShell 经管道输出的编码跟 locale 不一定一致，宁可出乱码
         # 也不能让 reader 线程抛 UnicodeDecodeError（实测会把整个体检吞成空串）。
@@ -118,27 +122,46 @@ def _python_procs_windows() -> list:
         return []
     procs = []
     for line in (out.stdout or "").splitlines():
-        parts = line.strip().split("|", 2)
-        if len(parts) < 2:
+        parts = line.strip().split("|", 3)
+        if len(parts) < 3:
             continue
         try:
             pid = int(parts[0])
-            started = datetime.fromisoformat(parts[1].strip()).timestamp()
+            ppid = int(parts[1])
+            started = datetime.fromisoformat(parts[2].strip()).timestamp()
         except Exception:
             continue
-        procs.append((pid, started, parts[2].strip() if len(parts) > 2 else ""))
+        procs.append((pid, ppid, started, parts[3].strip() if len(parts) > 3 else ""))
     return procs
 
 
 def _proc_start_windows() -> tuple:
-    """Windows 兜底：优先认命令行里带 server.py 的进程，其次才退回第一个 python.exe。"""
-    procs = _python_procs_windows()
-    for pid, started, cmd in procs:
+    """Windows 兜底：认命令行里带 server.py / launch.py 的进程。
+
+    为什么必须认 launch.py：本机服务走 deploy/windows/launch.py 启动，runpy 执行
+    server.py 后命令行里并没有 "server.py"（实测 2026-11-25：两个进程 24284/25256
+    的命令行都只有 launch.py）。旧实现只认 server.py，认不出就退回「第一个
+    python.exe」——实测把 index-tts 的 webui.py（pid 11492，anaconda 环境）当成大白
+    服务，于是 reload_check 报「7 个核心文件未生效」，而实际 hot_reload_state.json
+    的 pid 就是运行中的 25256，新代码早就加载好了。
+
+    认不出服务进程时返回 (None, None)：上层报 UNKNOWN 比认错进程强（认错会让判据
+    一直错，且看起来像真结论）。
+    """
+    cands = [p for p in _python_procs_windows()
+             if "server.py" in p[3] or "launch.py" in p[3]]
+    if not cands:
+        return None, None
+    snap = _loaded_state().get("pid")
+    if snap:
+        for pid, _ppid, started, _cmd in cands:
+            if int(pid) == int(snap):
+                return pid, started
+    for pid, _ppid, started, cmd in cands:
         if "server.py" in cmd:
             return pid, started
-    if procs:
-        return procs[0][0], procs[0][1]
-    return None, None
+    newest = max(cands, key=lambda p: p[2])
+    return newest[0], newest[2]
 
 
 def _autorestart_enabled() -> bool:
@@ -226,6 +249,20 @@ def _windows_port_lines(server_pids: list) -> list:
     return ["  监听端口: %s" % ", ".join(sorted(found))]
 
 
+def _proc_roots(procs: list, all_procs: list) -> list:
+    """这批 server 进程里，哪些是独立的服务实例。
+
+    两种入参形状不同，别传错：procs=[(pid, 启动时间, 命令行)]（体检用的三元组），
+    all_procs=[(pid, ppid, 启动时间, 命令行)]（_python_procs_windows 的原始四元组）。
+
+    判据是 ppid 也在本批里：那它是自替换重启留下的链内子进程，跟父进程是同一个服务。
+    父进程不在本批（launch.py 起的第一个进程 / 计划任务直接拉起）才算链首。
+    """
+    pids = {p for p, _t, _c in procs}
+    ppid_of = {pid: ppid for pid, ppid, _t, _c in all_procs}
+    return [p for p, _t, _c in procs if ppid_of.get(p) not in pids]
+
+
 def _restart_check_windows() -> str:
     """Windows 版重启体检：没有 systemd，改看「哪些进程在跑、谁在听端口、怎么重启」。
 
@@ -237,7 +274,8 @@ def _restart_check_windows() -> str:
     于是 --diag 反倒提示「加 --diag 再跑一次」——体检工具必须先能产出内容。
     """
     lines = ["Windows 体检（无 systemd，逐项读真实进程与端口）"]
-    procs = [(p, t, c) for p, t, c in _python_procs_windows() if "server.py" in c]
+    all_procs = _python_procs_windows()
+    procs = [(p, t, c) for p, _pp, t, c in all_procs if "server.py" in c]
     if procs:
         for pid, started, _cmd in procs:
             lines.append("  server 进程 PID %d，起于 %s"
@@ -245,8 +283,13 @@ def _restart_check_windows() -> str:
     else:
         lines.append("  未发现运行中的 server.py 进程 —— 服务没起来，改动自然不会生效")
     lines += _windows_port_lines([p for p, _t, _c in procs])
-    if len(procs) > 1:
-        lines.append("  [!] %d 个 server.py 进程并存，端口只可能被其中一个占住" % len(procs))
+    roots = _proc_roots(procs, all_procs)
+    if len(roots) > 1:
+        lines.append("  [!] %d 个互不相干的 server.py 并存，端口只可能被其中一个占住：%s"
+                     % (len(roots), ", ".join(str(p) for p in roots)))
+    elif len(procs) > len(roots):
+        lines.append("  进程父子链（自替换重启的过渡态，不是并存）：%s"
+                     % " → ".join(str(p) for p, _t, _c in procs))
     lines.append("  托管方式: 无 systemd（Windows 原生）；热重载自动重启 core_autorestart=%s"
                  % ("true" if _autorestart_enabled() else "false"))
     lines.append("  重启办法: venv\\Scripts\\python.exe deploy\\windows\\launch.py"
@@ -305,6 +348,7 @@ def main(as_json=False, quiet=False, diag=False):
                     "file": p.name,
                     "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
                     "ahead_sec": int(st.st_mtime - (state.get("at") or 0)),
+                    "ago_sec": int(time.time() - st.st_mtime),
                 })
     elif started:
         for p in files:
@@ -314,6 +358,7 @@ def main(as_json=False, quiet=False, diag=False):
                     "file": p.name,
                     "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m)),
                     "ahead_sec": int(m - started),
+                    "ago_sec": int(time.time() - m),
                 })
     res["stale"].sort(key=lambda x: -x["ahead_sec"])
     res["stale_count"] = len(res["stale"])
@@ -349,9 +394,12 @@ def main(as_json=False, quiet=False, diag=False):
         return 0
     print("[!] 有 %d 个核心文件的改动还没进运行中的进程：" % res["stale_count"])
     _ref = "已加载快照" if res["judge"] == "loaded_state" else "进程启动"
+    # 两个数必须分开说：ahead_sec 是「改动时刻 vs 快照时刻」的时间差，跟「已经等了多久」
+    # 无关。旧版只印 ahead_sec 且写成「比已加载快照晚 5086s」，实测被读成「卡死 84 分钟」
+    # （真实情况是改动后只过了 20 秒，守护正在等本轮对话收尾）。
     for it in res["stale"][:15]:
-        print("   %-24s 改于 %s（比%s晚 %ds）"
-              % (it["file"], it["mtime"], _ref, it["ahead_sec"]))
+        print("   %-24s 改于 %s（改动时刻晚于%s %ds；距今 %ds）"
+              % (it["file"], it["mtime"], _ref, it["ahead_sec"], it.get("ago_sec") or 0))
     if not auto:
         print("\n原因：core_autorestart=false —— 需要手动重启 server.py 才会生效。")
     diag_text = res.get("restart_check")

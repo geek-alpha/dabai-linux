@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":12,"fps":30,"size":"1920x1080"}'>
+<title>demo — 分镜即代码</title>
+<link rel="stylesheet" href="../kit.css">
+<style>
+  /* 场景专属时间轴。kit.css 只管形状，节奏写在这里。 */
+  .grid {
+    animation: gridPulse 12s var(--ease-in-out) both;
+  }
+  @keyframes gridPulse {
+    0%   { opacity: 0;    transform: scale(1.08); }
+    14%  { opacity: 0.62; transform: scale(1); }
+    60%  { opacity: 0.3;  }
+    100% { opacity: 0.38; }
+  }
+
+  .glow {
+    animation: breathe 12s var(--ease-in-out) both;
+    transform: translate(-6vw, -4vh);
+  }
+  @keyframes breathe {
+    0%   { opacity: 0;    transform: translate(-6vw, -4vh) scale(0.86); }
+    22%  { opacity: 0.9;  transform: translate(-6vw, -4vh) scale(1); }
+    68%  { opacity: 0.62; transform: translate(-2vw, -1vh) scale(1.06); }
+    100% { opacity: 0.78; transform: translate(-3vw, -2vh) scale(1.02); }
+  }
+
+  /* 收尾光带：品牌片常见的 punch，比加一句口号干净 */
+  .flare {
+    position: absolute;
+    z-index: 2;
+    left: 0; right: 0;
+    height: 26vh;
+    background: linear-gradient(to bottom, transparent, rgba(255,255,255,0.07), transparent);
+    animation: flareSweep 2.4s var(--ease-in-out) 8.6s both;
+    pointer-events: none;
+  }
+  @keyframes flareSweep {
+    0%   { opacity: 0; transform: translateY(110vh); }
+    25%  { opacity: 1; }
+    100% { opacity: 0; transform: translateY(-40vh); }
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="grid"></div>
+    <div class="glow"></div>
+    <div class="flare"></div>
+
+    <div class="stack">
+      <div class="kicker anim-fade" style="animation-delay:.35s">Battle Phoenix / Motion System</div>
+
+      <h1 class="title anim-rise" style="animation-delay:.65s;animation-duration:1.3s">
+        把分镜写成<br><span class="accent">可运行</span>的代码
+      </h1>
+
+      <div class="rule anim-sweep" style="animation-delay:1.55s"></div>
+
+      <p class="sub anim-rise" style="animation-delay:1.95s">
+        确定性逐帧渲染 · 一条命令出片 · 产物只由场景决定
+      </p>
+
+      <div class="chips">
+        <span class="chip anim-rise" style="animation-delay:2.70s">1920×1080</span>
+        <span class="chip anim-rise" style="animation-delay:2.90s">30 FPS</span>
+        <span class="chip anim-rise" style="animation-delay:3.10s">ZERO DEPENDENCY</span>
+      </div>
+    </div>
+
+    <div class="footer anim-fade" style="animation-delay:3.6s">
+      <span>Write the shot, not the timeline</span>
+      <span>2026 / Demo</span>
+    </div>
+  </div>
+</body>
+</html>

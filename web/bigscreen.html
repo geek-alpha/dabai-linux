@@ -410,7 +410,18 @@
       const _qUid = (new URLSearchParams(location.search).get('uid') || '').trim();
       const uid = _qUid || localStorage.getItem('dabai.userId') || 'u_' + Date.now().toString(36);
       localStorage.setItem('dabai.userId', uid);
-      ws.send(JSON.stringify({ type: 'set_user', user_id: uid }));
+      // 设备槽：与主页面共用同一个 deviceId —— 同台设备的大屏和聊天窗是一个端，
+      // 不该互相踢。不同 origin 下 localStorage 不通用，各自生成也正好就是两个端。
+      let dev = '';
+      try {
+        dev = localStorage.getItem('dabai.deviceId') || '';
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(dev)) {
+          dev = 'd_' + (Date.now().toString(36) + Math.random().toString(36).slice(2))
+            .replace(/[^A-Za-z0-9]/g, '').slice(0, 20);
+          localStorage.setItem('dabai.deviceId', dev);
+        }
+      } catch (e) { dev = ''; }
+      ws.send(JSON.stringify({ type: 'set_user', user_id: uid, device_id: dev }));
     };
     ws.onmessage = (ev) => {
       let msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }

@@ -58,10 +58,11 @@ class _FakeClock:
     影响 pytest/threading 自己的计时。
     """
 
-    def __init__(self, max_sleeps=200):
+    def __init__(self, max_sleeps=200, step=10.0):
         self.t = 1_000_000.0
         self.sleeps = 0
         self.max_sleeps = max_sleeps
+        self.step = step        # 每次 time() 前进多少秒：节流/期限类判据要靠它调分辨率
 
     def sleep(self, _secs=0.0):
         self.sleeps += 1
@@ -69,7 +70,7 @@ class _FakeClock:
             raise _StopLoop("保险丝熔断：守护循环次数超出预期（多半是没退出）")
 
     def time(self):
-        self.t += 10.0  # 每次查询前进 10s → 合并节流窗口立刻满足
+        self.t += self.step
         return self.t
 
 
@@ -125,9 +126,9 @@ class _OsProxy:
 
 
 def _run_watch_loop(monkeypatch, core_versions, restart_results,
-                    autorestart=True, max_sleeps=200):
+                    autorestart=True, max_sleeps=200, busy=False, clock_step=10.0):
     """驱动 _watch_loop 到自然退出（或保险丝熔断），返回 (异常, 重启调用, FS, 时钟)。"""
-    clock = _FakeClock(max_sleeps)
+    clock = _FakeClock(max_sleeps, step=clock_step)
     fs = _FakeFS(core_versions)
     calls = []
 
@@ -146,8 +147,8 @@ def _run_watch_loop(monkeypatch, core_versions, restart_results,
     monkeypatch.setattr(hr, "_scan_ext", lambda: [Path(_FakeFS.EXT)])
     monkeypatch.setattr(hr, "_snapshot", fs.snapshot)
     monkeypatch.setattr(hr, "_core_autorestart_enabled", lambda: autorestart)
-    monkeypatch.setattr(hr, "_busy_work_running", lambda: False)
-    monkeypatch.setattr(hr, "_active_turns_running", lambda: False)
+    monkeypatch.setattr(hr, "_busy_work_running", lambda: busy)
+    monkeypatch.setattr(hr, "_active_turns_running", lambda: busy)
     monkeypatch.setattr(hr, "_restart_process", fake_restart)
 
     err = None
@@ -352,3 +353,43 @@ def test_unknown_state_treated_as_busy(monkeypatch):
     """判不出来时按忙处理：延迟重启只是晚几秒，误判空闲是不可逆的。"""
     monkeypatch.setitem(sys.modules, "agent", None)
     assert hr._active_turns_running() is True
+
+# ---------- 推迟日志的节流：提示要留、刷屏要去掉 ----------
+#
+# 背景（2026-11-24）：一次长对话轮里连着改核心文件，RESTART_DEFER_INTERVAL=5s 让同一条
+# 「延迟重启」提示在终端里刷了上百条。机制本身没问题（等本轮收尾再重启是对的），但读日志的
+# 人只会得出「它卡死了、热重载根本没用」——这是可读性 bug，不是功能 bug，照样得用测试锁住。
+
+
+def test_defer_log_is_throttled_not_spammed(monkeypatch, caplog):
+    """忙碌期间同一批改动每 60 秒最多一条提示，而不是每 5 秒一条。"""
+    caplog.set_level("INFO")
+    err, calls, fs, clock = _run_watch_loop(
+        monkeypatch,
+        core_versions=[1, 2, 2],      # 变一次之后不再变：进推迟分支并停在那里
+        restart_results=[True],
+        busy=True,                    # 子智能体/对话轮恒忙 → 无限推迟
+        max_sleeps=200,
+        clock_step=1.0,               # 每轮只推进 1 秒，把「刷屏」的空间留出来
+    )
+    assert isinstance(err, _StopLoop), "忙碌时守护反而退出了"
+    assert clock.sleeps >= 50, "轮询次数太少，这条测试对刷屏是盲的（%d 次）" % clock.sleeps
+
+    msgs = [r.getMessage() for r in caplog.records if "待生效" in r.getMessage()]
+    assert msgs, "忙碌时一条推迟提示都没打 —— 用户看到的是『改了没反应』且毫无线索"
+    # 旧实现：每个 sleep 周期一条，200 次轮询 → 上百条。节流后大约 总秒数/60 条。
+    assert len(msgs) <= clock.sleeps // 10, (
+        "推迟提示没节流：%d 次轮询打出 %d 条（旧实现即刷屏）" % (clock.sleeps, len(msgs)))
+    assert all("已等" in m for m in msgs), "提示里必须带已等待时长，否则看不出它在推进"
+
+
+def test_defer_log_says_what_blocks_restart(monkeypatch, caplog):
+    """提示必须说清『卡在哪一步』：子智能体 vs 对话轮，两种等待的解释完全不同。"""
+    caplog.set_level("INFO")
+    _run_watch_loop(
+        monkeypatch, core_versions=[1, 2, 2], restart_results=[True],
+        busy=True, max_sleeps=30, clock_step=1.0,
+    )
+    msgs = [r.getMessage() for r in caplog.records if "待生效" in r.getMessage()]
+    assert msgs and any("子智能体" in m for m in msgs), (
+        "提示里没写清是谁在挡重启：%r" % (msgs[:2],))

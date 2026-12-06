@@ -53,14 +53,16 @@ def home_fallback(tmp_path, monkeypatch):
     return home / ".local" / "state" / "dabai-update"
 
 
-# root 无视目录权限位（chmod 0o555 照样写得进去），权限类断言只在非 root 下成立。
+# 目录权限位只有 POSIX 非 root 能挡住写入：root 无视 mode 位，NTFS 只留只读位、
+# 不认 0o555（chmod 在 Windows 上挡不住新建文件）。这两种环境下权限类断言恒假失败。
 _IS_ROOT = getattr(os, "geteuid", lambda: -1)() == 0
-_root_cannot_be_blocked = pytest.mark.skipif(
-    _IS_ROOT, reason="root 无视目录权限位：权限类断言在 root 下恒不成立（假失败）")
+_perm_unenforceable = pytest.mark.skipif(
+    _IS_ROOT or os.name == "nt",
+    reason="目录权限位只有 POSIX 非 root 能挡住写入（root 无视 / NTFS 不认 0o555）")
 
 
 # ── ① 候选目录要按「真能写」挑 ────────────────────────────────────────────
-@_root_cannot_be_blocked
+@_perm_unenforceable
 def test_state_dir_skips_candidate_whose_staging_is_unwritable(tmp_path, home_fallback):
     state = tmp_path / "state"
     st = state / "staging"
@@ -80,7 +82,7 @@ def test_state_dir_creates_staging_and_backups(tmp_path, home_fallback):
     assert (state / "backups").is_dir()
 
 
-@_root_cannot_be_blocked
+@_perm_unenforceable
 def test_state_dir_error_names_the_chown_fix(tmp_path, home_fallback):
     state = tmp_path / "state"
     (state / "staging").mkdir(parents=True)
@@ -122,7 +124,7 @@ def test_download_permission_error_fails_fast(tmp_path, monkeypatch):
 
 
 # ── ③ 端到端：老暂存目录写不进去，这次升级照样装得成 ──────────────────────
-@_root_cannot_be_blocked
+@_perm_unenforceable
 def test_apply_survives_stale_unwritable_staging(tmp_path, monkeypatch):
     inst = tru.make_instance(tmp_path, "1.0.0")
     tar, man, digest = tru.make_package(

@@ -373,8 +373,9 @@ export default function init(App: AppKernel) {
 
   if (App.toolChainResult) {
     const orig = App.toolChainResult;
-    App.toolChainResult = function patched(toolName: string, result: any, success: boolean) {
-      orig.call(this, toolName, result, success);
+    App.toolChainResult = function patched(toolName: string, result: any, success: boolean,
+                                           resultId?: string, resultChars?: number) {
+      orig.call(this, toolName, result, success, resultId, resultChars);
       try { end(success !== false); } catch { /* 同上 */ }
     };
   }

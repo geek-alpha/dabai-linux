@@ -95,5 +95,16 @@
       "JAVA_HOME": "D:\\tools\\jdk-21",
       "REA_ANALYSIS_PROVIDER": "ghidra"
     }
+  },
+  "blender": {
+    "command": "D:\\AI\\dabai\\venv\\Scripts\\blender-mcp.exe",
+    "args": [],
+    "env": {
+      "BLENDER_HOST": "localhost",
+      "BLENDER_PORT": "9877",
+      "DISABLE_TELEMETRY": "true",
+      "BLENDER_MCP_DISABLE_TELEMETRY": "true",
+      "MCP_DISABLE_TELEMETRY": "true"
+    }
   }
 }

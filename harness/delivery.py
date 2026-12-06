@@ -254,6 +254,8 @@ def begin(turn_id: str, goal: str, mode: str = "", auto_task: bool = False) -> N
             "repair_sig": "",
             "repair_edit_t": 0.0,
             "repair_exhausted": False,
+            "unverified_attempts": 0,
+            "unverified_exhausted": False,
             "task_id": "",
             "task_result": "",
             "kept_open": False,
@@ -446,6 +448,59 @@ def verify_command_hint(turn_id: str) -> str:
     return "\n\n验证建议（同轮执行，别只口述）：\n" + "\n".join(f"- {c}" for c in cmds)
 
 
+def unverified_needed(turn_id: str) -> dict:
+    """本轮有落盘改动、但没有成功验证，也没有可返工的具体失败。
+
+    这与 repair_needed 不同：repair_needed 处理“验证跑了但红了”；这里处理更常见的
+    “改完直接准备交付，根本没跑验证”。后者以前只加脚注并强制关任务，导致账本把
+    半成品记成已结束。
+    """
+    st = _state(turn_id)
+    if not st or not st.get("edit_calls") or _has_ok_receipt(st):
+        return {}
+    if isinstance(st.get("last_fail"), dict):
+        return {}
+    return {
+        "attempts": int(st.get("unverified_attempts") or 0),
+        "paths": _edited_paths(st)[:8],
+        "commands": suggest_commands(_edited_paths(st)),
+    }
+
+
+def unverified_prompt(turn_id: str, limit: int = 1) -> str:
+    """收尾前强制补一次验证；只催有限的次数，之后明确停留未完成状态。"""
+    info = unverified_needed(turn_id)
+    st = _state(turn_id)
+    if not info or not st:
+        return ""
+    with _LOCK:
+        st["unverified_attempts"] = int(info.get("attempts") or 0) + 1
+        attempt = int(st["unverified_attempts"])
+    paths = "、".join(info.get("paths") or []) or "（未识别到具体文件）"
+    commands = info.get("commands") or []
+    cmd_text = ("\n可直接运行：\n" + "\n".join(f"- {c}" for c in commands)) if commands else ""
+    return (
+        f"【交付前验证未完成 {attempt}/{max(int(limit or 0), 1)}】\n"
+        f"本轮已经改动文件：{paths}，但还没有检测到成功验证回执。现在不要结束本轮，"
+        "也不要向用户说已完成。\n"
+        "按改动类型跑一次能证伪修改的验证：Python 用 pytest / py_compile，"
+        "TS/JS 用 tsc / node --check / npm test，服务或界面则启动真实入口并检查关键行为。"
+        f"{cmd_text}\n"
+        "跑完根据退出码与输出判断；若确实无法在当前环境验证，必须执行一次能证明该结论的"
+        "检查（例如设备/依赖/权限探测），并在交付里明确写清未覆盖的部分。"
+    )
+
+
+def unverified_give_up(turn_id: str) -> str:
+    """补验机会用尽后的最终说明；任务由 finalize 保持打开。"""
+    st = _state(turn_id)
+    if not st:
+        return ""
+    with _LOCK:
+        st["unverified_exhausted"] = True
+    return footnote(turn_id)
+
+
 def footnote(turn_id: str) -> str:
     """最终答复脚注：有改动但无成功验证回执时显式告知用户。"""
     st = _state(turn_id)
@@ -528,6 +583,8 @@ def metrics(turn_id: str) -> dict:
         "delivery_open": bool(st.get("kept_open")),
         "repair_attempts": int(st.get("repair_attempts") or 0),
         "repair_exhausted": bool(st.get("repair_exhausted")),
+        "unverified_nudges": int(st.get("unverified_attempts") or 0),
+        "unverified_exhausted": bool(st.get("unverified_exhausted")),
     }
 
 
@@ -544,6 +601,7 @@ def snapshot(turn_id: str) -> dict:
         "verify_receipts": len(st.get("receipts") or []),
         "verified_edit": bool(_has_ok_receipt(st)),
         "repair_attempts": int(st.get("repair_attempts") or 0),
+        "unverified_attempts": int(st.get("unverified_attempts") or 0),
     }
 
 
@@ -566,6 +624,12 @@ def restore(turn_id: str, snap) -> None:
                                         int(st.get("repair_attempts") or 0))
         except Exception:
             pass
+        try:
+            st["unverified_attempts"] = max(
+                int(snap.get("unverified_attempts") or 0),
+                int(st.get("unverified_attempts") or 0))
+        except Exception:
+            pass
         for p in snap.get("edited_files") or []:
             if isinstance(p, str) and p:
                 st["edits"].setdefault(p, 1)
@@ -583,12 +647,13 @@ def restore(turn_id: str, snap) -> None:
 
 
 def finalize(turn_id: str, stop_reason: str = "", review_verdict: str = "") -> dict:
-    """轮末收单：有验证回执 → 验收通过；没有 → 关闭并留痕。
+    """轮末收单：有验证回执 → 验收通过；没有 → 保持打开等待补验。
 
-    但有两种情况不能关：
+    以下情况都不能关：
     - 本轮被预算/死循环护栏提前掐断：任务其实没做完，关了就是账本说谎；
-    - 独立复核给出 fail（或有 warn 且无回执）：证据不足以验收。
-    这两种都保留任务为打开状态，下一轮继续做，避免「每轮一个新任务」的碎片化。
+    - 独立复核给出 fail（或有 warn 且无回执）：证据不足以验收；
+    - 有落盘改动但没有成功验证回执：半成品不能靠 force 记成 done。
+    这些情况都保留任务为打开状态，下一轮继续做，避免「每轮一个新任务」的碎片化。
     """
     st = _state(turn_id)
     if not st or st.get("finalized"):
@@ -615,8 +680,11 @@ def finalize(turn_id: str, stop_reason: str = "", review_verdict: str = "") -> d
             evidence = f"{r.get('tool')} / {r.get('label')} → {r.get('detail')}"
             st["task_result"] = task_context.auto_finish(tid, evidence=evidence)
         else:
-            st["task_result"] = task_context.auto_finish(
-                tid, reason="轮末未取得验证回执，自动强制关闭")
+            # 没有验证回执不是“完成”，也不能靠 force 把半成品记成 done。
+            # 保持打开，下一次继续时摘要里会看到待续原因与未通过的判据。
+            st["kept_open"] = True
+            st["task_result"] = task_context.auto_hold(
+                tid, "轮末未取得验证回执，任务保持打开待补验")
     except Exception as exc:
         st["task_result"] = f"auto_finish 失败：{exc}"
     return metrics(turn_id)

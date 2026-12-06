@@ -131,7 +131,7 @@ COMMENT_MIN_LINES = 200
 # 同源（有测试防分叉）。低于这个轮数时「0 次触发」是必然，不是异常——门槛不写进
 # 判据，报告会把「样本还不够」读成「判据坏了」，把一轮时间花在查一个没问题的地方。
 PLAN_MISS_STREAK_N = 2
-SINGLE_RO_STREAK_N = 3
+SINGLE_RO_STREAK_N = 2
 
 # 多步轮判据的两个门槛，与 agent.py 的 _plan_miss_note 同源（有测试防分叉）。
 PLAN_MISS_MIN_CALLS = 3

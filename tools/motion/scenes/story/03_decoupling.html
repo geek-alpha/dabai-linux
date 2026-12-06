@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":8,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  #stage{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script src="../../lib/glsl.js"></script>
+<script src="../../lib/engine.js"></script>
+<script src="../../lib/story.js"></script>
+<script>
+// 幕三 / 放晴 —— 三十八万年的不透明，一刹那的透明。
+// 这一幕的全部戏都在"透射率"上：雾不是整体变淡，是从最薄的地方开始破，
+// 先裂成团块、团块再收缩，最后只剩下星星。
+// 整片变淡等于没戏；分裂才有"雾真的散了"的实感。
+window.SCENE = {
+  frag: `
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.050);
+
+  float t = uTime;
+  float r = length(uv);
+  float ang = atan(uv.y, uv.x);
+
+  // 两层雾：大团块负责构图，细结构负责"雾是活的"
+  float n1 = warpedFbm(vec3(uv * 1.65 + vec2(0.0, t * 0.012), t * 0.045), 5, 1.75);
+  float n2 = warpedFbm(vec3(uv * 4.30 + vec2(7.3, 2.1), t * 0.085), 4, 1.40);
+  float dens = n1 * 0.64 + n2 * 0.36;
+
+  // 阈值上移 = 雾变薄。起始阈值低于密度场的下限，开场就是满屏不透光；
+  // 收尾要抬到密度场之上，雾必须真的没掉——留一层黑团块只会像墨迹，不像雾散
+  float th = mix(-0.40, 0.82, smoothstep(0.40, 7.20, t));
+  float vis = smoothstep(th, th + 0.085, dens);
+
+  // 雾自身是高温等离子在发光，随冷却变暗
+  float cool = smoothstep(0.40, 7.60, t);
+  float glow = vis * mix(0.95, 0.02, cool);
+  vec3 fogCol = kelvin(mix(10600.0, 6200.0, cool));
+
+  vec3 col = fogCol * glow * 0.90;
+  // 中心厚、四周薄：给雾一点体积分布，不然是一张平贴图
+  col *= 0.55 + 0.75 * exp(-r * 1.05);
+  // 等离子的颗粒感：大块平色是"图"，有颗粒才是"介质"
+  col *= 0.86 + 0.28 * n2;
+
+  // 星空：只在雾薄的地方透出来，并且要有时间门——雾没散之前不该看见星
+  float clear = 1.0 - vis;
+  vec2 sq = floor(fc * 0.62);
+  float h = hash12(sq);
+  float star = step(0.99840, h) * (0.22 + 0.78 * hash12(sq + 9.1));
+  float tw = 0.86 + 0.14 * sin(t * 2.3 + h * 62.0);
+  vec3 starCol = kelvin(mix(9600.0, 4800.0, hash12(sq + 3.3)));
+  col += starCol * star * tw * clear * smoothstep(2.20, 6.60, t) * 1.35;
+
+  // 第一批结构：几个极暗的模糊光斑，暗示"远处已经有东西在聚起来了"
+  vec2 bg = floor(uv * 5.0) ;
+  float bh = hash12(bg + 17.0);
+  float blob = step(0.955, bh) * exp(-length(fract(uv * 5.0) - 0.5) * 5.5);
+  col += kelvin(6800.0) * blob * 0.030 * clear * smoothstep(3.60, 7.60, t);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.12,
+    bloom: 0.50,
+    ca: 0.0080,
+    vignette: 1.22,
+    grain: 0.016,
+    halation: 0.14,
+    threshold: 0.80,
+    knee: 0.30,
+    tint: [1.0, 0.990, 0.978]
+  },
+  onFrame(t) { window.STORY.tick(t); }
+};
+
+window.STORY.init([
+  { t0: 0.6, t1: 3.4, text: '三十八万年，宇宙是一锅奶白色的雾。' },
+  { t0: 3.7, t1: 6.0, text: '光走不了多远，就被撞回来。' },
+  { t0: 6.3, t1: 8.0, text: '直到雾散去——光，第一次跑完了全程。' }
+]);
+
+window.Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

@@ -435,14 +435,9 @@ export default (function init(App: AppKernel) {
       setTimeout(App._flushPendingAIActions, 50);
     }
   };
-  App.showSubtitle = function showSubtitle(text: string) {
-    if (!text) {
-      App.subtitle!.classList.remove('show');
-      return;
-    }
-    App.subtitle!.textContent = text;
-    App.subtitle!.classList.add('show');
-  };
+  // 舞台字幕已下线：回复文字只在聊天面板呈现，避免同一句话同时压在角色脚下和气泡里。
+  // VR 信息层的字幕由 vr-ui 包裹本函数自行同步（它读自己的 subText），不依赖这里的 DOM 写入。
+  App.showSubtitle = function showSubtitle(_text: string) {};
   /* ============================================================
    *  WebSocket
    * ============================================================ */

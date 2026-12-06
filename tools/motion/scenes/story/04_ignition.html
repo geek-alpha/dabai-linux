@@ -1,0 +1,99 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":8,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  #stage{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script src="../../lib/glsl.js"></script>
+<script src="../../lib/engine.js"></script>
+<script src="../../lib/story.js"></script>
+<script>
+// 幕四 / 点燃 —— 黑暗里一团氢云塌陷，中心热到氢不再是氢。
+// 这一镜的对手是"过早发亮"：星星必须在第 4 秒才出现，
+// 前面的四秒只能靠气体的流动和向心收缩维持画面，这是全片最考验耐心的镜头。
+window.SCENE = {
+  frag: `
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.055);
+
+  float t = uTime;
+  // 云的对称中心略偏左：正中有种证件照的死板
+  vec2 c = vec2(-0.085, -0.020);
+  vec2 d = uv - c;
+  float r = length(d) + 1e-5;
+  float ang = atan(d.y, d.x);
+
+  // 塌陷：源空间向心输运 + 缓慢自转。云不是"变暗"，是被拖进中心
+  float rate = 0.115;
+  float rs = (r + 0.045) * exp(t * rate) - 0.045;
+  vec2 sp = vec2(cos(ang + 0.16 * t), sin(ang + 0.16 * t)) * max(rs, 0.0);
+
+  float cloud = warpedFbm(vec3(sp * 3.1, t * 0.07), 5, 1.95);
+  cloud = pow(clamp(cloud, 0.0, 1.0), 1.45);
+  // 云的重心：靠近中心更厚，外面稀薄。收得紧一点，黑才留得下来
+  float cloudMask = exp(-r * 2.60);
+
+  // 星星在第 4 秒后点燃，色温从余烬的暗红一路升到蓝白
+  float ignite = smoothstep(4.10, 7.40, t);
+  float T = mix(1750.0, 14200.0, ignite);
+  float coreR = 0.00038 + 0.00110 * ignite;
+  float core = exp(-r * r / coreR) * (0.10 + 4.20 * ignite);
+
+  // 星光照亮周围的气体：这是"它真的在发光"的证据。
+  // 云亮度必须远低于星核——两者一起亮，星就淹在云里了
+  float lit = exp(-r * 2.60) * (0.04 + 1.30 * ignite);
+  // 云的颜色和星光的颜色分开：云是暖橙的尘，星光是蓝白的，
+  // 两者同色就分不出“光在照尘埃”这件事
+  vec3 cloudOwn = kelvin(2350.0);
+  vec3 col = cloudOwn * cloud * cloudMask * 0.15;
+  col += kelvin(T) * cloud * cloudMask * lit * 0.55;
+  col += kelvin(15000.0) * core;
+
+  // 尘埃遮挡：致密处翻过来当暗带，云才有前后层次
+  float dust = smoothstep(0.42, 0.72, warpedFbm(vec3(sp * 5.5 + 3.7, t * 0.05), 4, 1.5));
+  col *= 1.0 - 0.72 * dust * (1.0 - 0.40 * ignite);
+
+  // 星野：极暗，只交代这里是太空
+  vec2 sq = floor(fc * 0.62);
+  float h = hash12(sq);
+  col += kelvin(8200.0) * step(0.99870, h) * (0.3 + 0.7 * hash12(sq + 4.4))
+       * 0.28 * (1.0 - 0.55 * ignite);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.22,
+    bloom: 0.60,
+    ca: 0.0100,
+    vignette: 1.24,
+    grain: 0.016,
+    halation: 0.20,
+    threshold: 0.82,
+    knee: 0.30,
+    tint: [1.0, 0.988, 0.974]
+  },
+  onFrame(t) { window.STORY.tick(t); }
+};
+
+window.STORY.init([
+  { t0: 0.6, t1: 3.2, text: '黑暗里，一团氢云开始塌陷。' },
+  { t0: 3.5, t1: 6.2, text: '中心越来越热，热到氢不再是氢。' },
+  { t0: 6.5, t1: 8.0, text: '第一颗恒星，点燃了。',
+    sub: '它只活了三百万年，却把宇宙从黑暗里叫醒' }
+]);
+
+window.Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

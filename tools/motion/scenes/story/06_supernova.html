@@ -1,0 +1,119 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":8,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  #stage{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script src="../../lib/glsl.js"></script>
+<script src="../../lib/engine.js"></script>
+<script src="../../lib/story.js"></script>
+<script>
+// 幕六 / 超新星 —— 先塌，再炸。顺序不能反。
+// 这一幕的力气全在对比：两秒钟把一颗恒星压成一个点，然后用一帧把它撕开。
+// 如果一上来就炸，观众只会看到又一次闪光——第二次闪光就不值钱了。
+window.SCENE = {
+  frag: `
+float ridged(vec3 p, int oct){
+  float a = 0.5, s = 0.0, nrm = 0.0;
+  for (int i = 0; i < 8; i++){
+    if (i >= oct) break;
+    float v = 1.0 - abs(noise3(p) * 2.0 - 1.0);
+    s += a * v * v;
+    nrm += a;
+    p = ROT * p * 2.03;
+    a *= 0.5;
+  }
+  return s / max(nrm, 1e-5);
+}
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.060);
+
+  float t = uTime;
+  float r = length(uv) + 1e-5;
+  float ang = atan(uv.y, uv.x);
+
+  // 坍缩：半径在 1.7 秒内塌到 1/10。这是"铁核撑不住"的全部表演
+  float collapse = smoothstep(0.30, 2.00, t);
+  float R = mix(0.315, 0.030, pow(collapse, 1.6));
+  float rr = r / max(R, 1e-4);
+
+  float wob = 0.050 * snoise3(vec3(ang * 2.6, rr * 3.0, t * 0.60));
+  float x = rr + wob;
+  float ball = smoothstep(1.00, 0.96, x);
+  float gran = ridged(vec3(ang * 9.0, rr * 6.0, t * 0.55), 3);
+
+  // 坍缩时表面被压得越来越亮越来越蓝：引力势能全变成热
+  vec3 starCol = mix(kelvin(3200.0), kelvin(16000.0), collapse);
+  vec3 col = starCol * ball * (0.85 + 0.9 * gran) * 0.90;
+
+  // 中心核：坍缩越猛越亮，这是"零点三秒"那一瞬
+  col += kelvin(16000.0) * exp(-r * r / (0.00040 + 0.0020 * collapse)) * (0.25 + 3.10 * collapse);
+
+  // ---- 爆发 ----
+  float since = max(0.0, t - 2.10);
+  // 冲击波前沿：一上来就很快，之后减速（真实遗迹也是先快后慢）
+  float front = 0.045 + 0.62 * pow(since, 0.72);
+  float wt = 14.0 / (0.20 + front * 5.0);
+  float shock = exp(-pow((r - front) * wt, 2.0));
+
+  // 遗迹的丝：极坐标放射 + 对数径向，天然是"外抛的纤维"
+  float lr = log(r + 0.030);
+  float fil = pow(ridged(vec3(cos(ang) * 4.0, sin(ang) * 4.0, lr * 2.3 - since * 0.70), 4), 2.8);
+  float fil2 = pow(ridged(vec3(cos(ang) * 7.5, sin(ang) * 7.5, lr * 1.7 - since * 0.45), 3), 3.4);
+
+  float cool = smoothstep(2.10, 7.80, t);
+  // 双色：重元素的丝走红金，快速抛射走青蓝。单一色温的遗迹就是一只棕色网状物
+  vec3 filC  = mix(kelvin(9600.0), kelvin(3600.0), cool);
+  vec3 filC2 = kelvin(11000.0);
+  float remn = shock * 0.85 + exp(-r * 1.35) * 0.30;
+  float show = smoothstep(2.05, 2.32, t) * exp(-since * 0.10);
+  col += filC  * remn * (0.18 + 1.55 * fil)  * show * 0.62;
+  col += filC2 * remn * (0.10 + 1.05 * fil2) * show * 0.55;
+
+  // 中子星：遗迹正中那颗还在转的点，脉动给"它没有死"留个伏笔
+  float pulse = 0.75 + 0.25 * sin(since * 11.0);
+  // 中子星：几像素的一个亮点就够。半径一给大，它就把遗迹变成一个白球
+  col += kelvin(18000.0) * exp(-r * r / 0.0000048) * 1.60 * pulse * smoothstep(2.10, 2.60, t);
+
+  // 爆发的闪白，只给一瞬
+  col += kelvin(16000.0) * exp(-max(t - 2.10, 0.0) * 6.5) * 7.20 * step(2.00, t);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.08,
+    bloom: 0.62,
+    ca: 0.0150,
+    vignette: 1.24,
+    grain: 0.015,
+    halation: 0.16,
+    threshold: 0.86,
+    knee: 0.30,
+    tint: [1.0, 0.984, 0.968]
+  },
+  onFrame(t) { window.STORY.tick(t); }
+};
+
+window.STORY.init([
+  { t0: 0.4, t1: 2.3, text: '铁核撑不住了。' },
+  { t0: 2.7, t1: 5.2, text: '零点三秒，它向内坍缩，然后炸开。' },
+  { t0: 5.5, t1: 8.0, text: '你骨头里的钙，就是这一刻造的。',
+    sub: '这一刻之前，宇宙里还没有碳、氧、铁' }
+]);
+
+window.Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

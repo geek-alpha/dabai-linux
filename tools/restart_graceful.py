@@ -13,6 +13,10 @@
   3. 盯端口直到 LISTENING，失败重试一次，全过程写 data/restart_status.txt
 
 自检：--check 只报告会杀掉谁、会用什么命令起，不动进程。
+
+--detach：先把自己的进程树关系甩掉再干活。调用方是服务进程的后代时（agent 的 shell
+就跑在服务进程里）必须加——杀旧进程用的是 taskkill /T，会顺着父子链一路杀，
+包括正在重启的那个脚本自己，结果是「旧进程杀了、新进程没起、服务彻底没了」。
 """
 from __future__ import annotations
 
@@ -94,12 +98,44 @@ def _spawn() -> subprocess.Popen:
     )
 
 
+def _detach(argv: list[str]) -> int:
+    """用 WMI 起一个自己：新进程挂在 WmiPrvSE 下，与原进程树没有父子关系，
+    taskkill /T 杀旧进程时碰不到它。"""
+    cmd = subprocess.list2cmdline([sys.executable, str(Path(__file__).resolve()), *argv])
+    ps = (
+        "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+        "-Arguments @{CommandLine='" + cmd.replace("'", "''") + "'}"
+    )
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, timeout=60,
+                           encoding="utf-8", errors="replace")
+    except Exception as exc:
+        print(f"[!] 脱钩失败：{exc}", file=sys.stderr)
+        return 1
+    out = (r.stdout or "").strip()
+    if r.returncode != 0 or not out.endswith("0"):
+        print(f"[!] 脱钩失败（rc={r.returncode}）：{out or r.stderr}", file=sys.stderr)
+        return 1
+    print(f"[i] 已脱离进程树，重启由独立进程接手：{cmd}", flush=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="延迟重启大白服务")
     ap.add_argument("--delay", type=float, default=40.0, help="等多少秒再动手（让当前回复先发出去）")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--check", action="store_true", help="只报告计划，不动进程")
+    ap.add_argument("--detach", action="store_true",
+                    help="先脱离当前进程树再干（在服务进程里发起的重启必须加，否则会把重启器自己杀掉）")
+    ap.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if args.detach and not args.detached:
+        rest = ["--delay", str(args.delay), "--port", str(args.port), "--detached"]
+        if args.check:
+            rest.append("--check")
+        return _detach(rest)
 
     owners = port_owners(args.port)
     if args.check:

@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":6,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<script src="../lib/glsl.js"></script>
+<script src="../lib/engine.js"></script>
+<script>
+// 镜头 04 / FLOW —— 03 闪白之后切进来：能量沿径向奔涌出去。
+// 关键在"各向异性"：噪声必须在角度方向高频、径向方向低频，
+// 才会拉成放射丝。各向同性的 fbm 只能得到一团灰噪点（V1 的失败）。
+window.SCENE = {
+  frag: `
+float easeInOut(float x){ return x*x*(3.0-2.0*x); }
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.11);
+
+  float prog = clamp(uTime / 6.0, 0.0, 1.0);
+  float e = easeInOut(prog);
+
+  // 整体向外推开：镜头的"奔涌"由尺度变化表达，比平移更有速度感
+  uv *= 1.0 - 0.42 * e;
+
+  float r = length(uv);
+  float a = atan(uv.y, uv.x);
+
+  // 四层放射丝：频率、速度、衰减各不相同，叠出层次。
+  // 单层永远像一圈规整的条纹，四层才有流体的杂乱
+  float rays = 0.0;
+  for (int i = 0; i < 4; i++){
+    float fi = float(i);
+    float freq = 5.0 + fi * 8.5;
+    float speed = 0.7 + fi * 0.62;
+    // 相位扰动：没有它，等比频率一眼就是程序生成的
+    float n = fbm3(vec3(a * 1.8 + fi * 7.3, r * 2.6 - uTime * 0.5, fi * 3.1), 3);
+    float ph = a * freq - uTime * speed + r * (2.2 + fi * 1.4) + n * 6.5;
+    rays += pow(clamp(sin(ph) * 0.5 + 0.5, 0.0, 1.0), 9.0) / (1.0 + fi * 0.75);
+  }
+
+  // 径向流动：沿半径高速滚动，给丝以"正在往外冲"的实质
+  float flow = fbm3(vec3(a * 2.6, r * 4.2 - uTime * 3.4, uTime * 0.18), 4);
+  rays *= 0.45 + 0.85 * flow;
+
+  // 中心让开：正对镜头的那一点不该被丝糊死
+  rays *= smoothstep(0.03, 0.30, r);
+  rays *= 1.0 - smoothstep(0.45, 1.10, r);
+
+  vec3 hot  = kelvin(3200.0);
+  vec3 warm = kelvin(2050.0);
+  vec3 cool = kelvin(9200.0);
+
+  // 冷暖分层沿用全片调子：内炽白、中橙金、外青蓝
+  vec3 tint = mix(warm, cool, smoothstep(0.12, 0.95, r));
+  vec3 col = tint * rays * 0.95;
+  col += hot * pow(rays, 2.4) * 0.85;
+
+  // 中心残核：01~03 那颗球的余烬，让观众认得出是同一个东西
+  float core = exp(-r * 5.0) * (1.0 - 0.6 * e);
+  col += kelvin(2800.0) * core * 0.75;
+
+  // 接 03 的白闪淡入，末尾收暗给 05 让位
+  col *= smoothstep(0.0, 0.30, uTime);
+  col *= 1.0 - smoothstep(5.45, 6.0, uTime);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 0.85,
+    bloom: 0.45,
+    ca: 0.0150,
+    vignette: 1.36,
+    grain: 0.016,
+    halation: 0.44,
+    fade: 1.0,
+    threshold: 1.00,
+    knee: 0.30,
+    tint: [1.0, 0.988, 0.972]
+  }
+};
+
+Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

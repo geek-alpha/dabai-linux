@@ -1,0 +1,102 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":8,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  #stage{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script src="../../lib/glsl.js"></script>
+<script src="../../lib/engine.js"></script>
+<script src="../../lib/story.js"></script>
+<script>
+// 幕二 / 爆胀 —— 不是物质在飞散，是空间自己在长出来。
+// V1 灰白圆盘、V2 满屏肉色纤维、V3 一颗带边缘环的白球（像圆贴纸）。
+// 三次都栽在"想画一个物体"上。这一幕只有一刹那，该画的是光，不是东西：
+// 吃曝的白 + 细密放射芒 + 快速外移的冲击环，全程冷色，冷却时只降到灰白。
+// 暖色一律不进这一幕——棕色一出现，宇宙就变成了咖啡渍。
+window.SCENE = {
+  frag: `
+float ridged(vec3 p, int oct){
+  float a = 0.5, s = 0.0, nrm = 0.0;
+  for (int i = 0; i < 8; i++){
+    if (i >= oct) break;
+    float v = 1.0 - abs(noise3(p) * 2.0 - 1.0);
+    s += a * v * v;
+    nrm += a;
+    p = ROT * p * 2.03;
+    a *= 0.5;
+  }
+  return s / max(nrm, 1e-5);
+}
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.070);
+
+  float t = uTime;
+  // 视场本身在向外膨：这才有"空间在长"的味道，而不是一个物体在变大
+  uv *= 1.0 / (1.0 + t * 0.055);
+
+  float r = length(uv) + 1e-5;
+  float ang = atan(uv.y, uv.x);
+  float lr = log(r + 0.020);
+
+  // 细芒：角向高频、径向低频，所以是放射状的长芒而不是斑点
+  float rays  = pow(ridged(vec3(cos(ang) * 7.5, sin(ang) * 7.5, lr * 2.2 - t * 0.90), 3), 4.5);
+  float rays2 = pow(ridged(vec3(cos(ang) * 3.2, sin(ang) * 3.2, lr * 1.6 - t * 0.55), 3), 3.0);
+
+  float cool = smoothstep(0.50, 7.80, t);
+  vec3 c1 = mix(kelvin(13000.0), kelvin(8200.0), cool);
+  vec3 c2 = mix(kelvin(9200.0),  kelvin(6000.0), cool);
+
+  float radial = exp(-r * 1.45);
+  float inten = 0.55 + 2.60 * exp(-t * 0.55);
+
+  vec3 col = c1 * rays * radial * inten * 0.85;
+  col += c2 * rays2 * exp(-r * 2.20) * inten * 0.55;
+
+  // 中心核：炸点本身
+  col += kelvin(15000.0) * exp(-r * r / 0.0016) * 2.40 * exp(-t * 0.30);
+
+  // 冲击环：快速外移的一圈，很淡但读者靠它感到"有东西正在扫过来"
+  float shockR = 0.08 + t * 0.42;
+  col += kelvin(11000.0) * exp(-pow((r - shockR) * 10.0, 2.0)) * 0.50 * exp(-t * 0.35);
+
+  // 全屏闪白。线性值要 6 以上才压得出纯白——ACES 在 1 附近就开始压缩了
+  col += kelvin(16000.0) * exp(-t * 4.2) * 7.40;
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.15,
+    bloom: 0.62,
+    ca: 0.0140,
+    vignette: 1.20,
+    grain: 0.014,
+    halation: 0.10,
+    threshold: 0.85,
+    knee: 0.30,
+    tint: [1.0, 0.986, 0.972]
+  },
+  onFrame(t) { window.STORY.tick(t); }
+};
+
+window.STORY.init([
+  { t0: 0.5, t1: 3.3, text: '它撑不住了。' },
+  { t0: 3.6, t1: 7.9, text: '不是物质在飞散——是空间本身，在长出来。',
+    sub: '十的负三十二次方秒之内，宇宙大了十的二十六次方倍' }
+]);
+
+window.Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

@@ -13,7 +13,7 @@
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
     <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
-    <link rel="stylesheet" href="/static/style.css?v=41">
+    <link rel="stylesheet" href="/static/style.css?v=42">
     <!-- 普通用户看不到管理员专属入口（任务中心/工作区）：点了也是 403，不如不显示。
          角色由服务端在 head 收尾标签之前同步注入
          （形如 window.__ROLE=...; document.documentElement.dataset.role=...;，见 server.py 的 index 路由）。 -->
@@ -37,7 +37,6 @@
         <section id="stage">
             <canvas id="three-canvas"></canvas>
             <div id="status-badge" class="status-badge"><span class="status-dot"></span>连接中…</div>
-            <div id="subtitle" class="subtitle"></div>
 
             <!-- 拖拽导入提示 -->
             <div id="drop-hint" class="drop-hint">
@@ -240,7 +239,7 @@
                             <option value="auto">自动（fq 代理，未启动自动拉起 Clash）</option>
                             <option value="custom">自定义代理地址…</option>
                         </select>
-                        <button id="llm-proxy-save" type="button" style="background:linear-gradient(135deg,#7c5cff,#a78bfa);border:none;border-radius:8px;color:#fff;font-size:12px;padding:8px 14px;cursor:pointer;white-space:nowrap">保存</button>
+                        <button id="llm-proxy-save" type="button" style="background:linear-gradient(135deg,#7c5cff,#a78bfa);border:none;border-radius:8px;color:#fff;font-size: 11px;padding:8px 14px;cursor:pointer;white-space:nowrap">保存</button>
                     </div>
                     <input id="llm-proxy-url" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="display:none;margin-top:6px;width:100%">
                     <div class="tts-tip" id="llm-proxy-status"></div>
@@ -302,16 +301,16 @@
                 </div>
                 <div class="tts-field">
                     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                        <button id="provider-test-btn" type="button" style="background:rgba(124,92,255,0.15);border:1px solid rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size:12px;padding:6px 12px;cursor:pointer">测试并加载模型</button>
+                        <button id="provider-test-btn" type="button" style="background:rgba(124,92,255,0.15);border:1px solid rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size: 11px;padding:6px 12px;cursor:pointer">测试并加载模型</button>
                         <span class="tts-tip" id="provider-test-result">按上方地址测试连通性，成功后可选默认模型</span>
                     </div>
                     <select id="provider-models" style="width:100%;margin-top:6px;display:none"></select>
                 </div>
             </div>
             <div class="modal-footer" style="display:flex;gap:8px;justify-content:flex-end;align-items:center">
-                <button id="provider-delete-btn" type="button" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.4);border-radius:8px;color:#f87171;font-size:12px;padding:6px 12px;cursor:pointer;display:none">删除</button>
+                <button id="provider-delete-btn" type="button" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.4);border-radius:8px;color:#f87171;font-size: 11px;padding:6px 12px;cursor:pointer;display:none">删除</button>
                 <span style="flex:1"></span>
-                <button id="provider-save-btn" type="button" style="background:linear-gradient(135deg,#7c5cff,#a78bfa);border:none;border-radius:8px;color:#fff;font-size:12px;padding:8px 16px;cursor:pointer">保存</button>
+                <button id="provider-save-btn" type="button" style="background:linear-gradient(135deg,#7c5cff,#a78bfa);border:none;border-radius:8px;color:#fff;font-size: 11px;padding:8px 16px;cursor:pointer">保存</button>
             </div>
         </div>
     </div>
@@ -339,10 +338,18 @@
                     <div class="tts-tip">设置后 AI 会用这个称呼叫你；留空则 AI 不会随便起称呼，只称"你"。</div>
                 </div>
                 <div class="tts-field">
+                    <label for="rc-wake-word">唤醒词（喊一句就能说话，不用打字）</label>
+                    <div style="display:flex;gap:8px;align-items:center">
+                        <input id="rc-wake-word" type="text" maxlength="16" placeholder="默认：大白" style="flex:1;min-width:0">
+                        <label style="display:flex;align-items:center;gap:4px;white-space:nowrap;font-size: 11px;cursor:pointer"><input id="rc-wake-enabled" type="checkbox" checked style="width:auto"> 默认开启</label>
+                    </div>
+                    <div class="tts-tip">识别在本机跑，声音不出设备；叫一声→开麦→说完停顿自动发送→回到待唤醒。念不出来的词保存时会提示。</div>
+                </div>
+                <div class="tts-field">
                     <label for="rc-model-select">外形（3D 模型）</label>
                     <div style="display:flex;gap:8px;align-items:stretch">
                         <select id="rc-model-select" style="flex:1"></select>
-                        <button id="rc-model-upload-btn" type="button" data-admin-only title="上传新模型" style="flex:0 0 44px;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size:20px;cursor:pointer;line-height:1">+</button>
+                        <button id="rc-model-upload-btn" type="button" data-admin-only title="上传新模型" style="flex:0 0 44px;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size: 18px;cursor:pointer;line-height:1">+</button>
                     </div>
                     <input id="rc-model-file-input" type="file" accept=".glb,.gltf,.vrm" hidden>
                     <div class="tts-tip">支持 GLB / GLTF / VRM，单文件 ≤ 80MB</div>
@@ -351,7 +358,7 @@
                     <label>大语言模型（选供应商 + 模型；供应商是全局资源，可在「大厅 → 供应商」添加管理）</label>
                     <div style="display:flex;gap:8px;align-items:center">
                         <select id="rc-llm-provider-select" style="flex:1;min-width:0"><option value="">（跟随全局当前供应商）</option></select>
-                        <button id="rc-llm-manage-btn" type="button" data-admin-only title="打开供应商管理（大厅的「供应商」按钮）" style="flex:0 0 auto;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size:12px;padding:6px 10px;cursor:pointer;white-space:nowrap">管理供应商</button>
+                        <button id="rc-llm-manage-btn" type="button" data-admin-only title="打开供应商管理（大厅的「供应商」按钮）" style="flex:0 0 auto;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size: 11px;padding:6px 10px;cursor:pointer;white-space:nowrap">管理供应商</button>
                     </div>
                     <div class="tts-tip">留空「供应商」= 跟随当前全局使用的供应商；选好后下方自动加载它的模型列表</div>
                 </div>
@@ -359,7 +366,7 @@
                     <label for="rc-llm-model">模型</label>
                     <div style="display:flex;gap:8px;align-items:stretch">
                         <select id="rc-llm-model" style="flex:1"><option value="">（选择供应商后加载模型…）</option></select>
-                        <button id="rc-llm-refresh-btn" type="button" title="从所选供应商刷新模型列表" style="flex:0 0 44px;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size:18px;cursor:pointer;line-height:1">↻</button>
+                        <button id="rc-llm-refresh-btn" type="button" title="从所选供应商刷新模型列表" style="flex:0 0 44px;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size: 16px;cursor:pointer;line-height:1">↻</button>
                     </div>
                     <div class="tts-tip" id="rc-llm-tip">模型只从所选供应商加载，不会串用其它提供方的模型</div>
                 </div>
@@ -385,7 +392,7 @@
                     <select id="rc-aux-provider-select" style="width:100%"><option value="">（跟随全局当前供应商）</option></select>
                     <div style="display:flex;gap:8px;align-items:stretch;margin-top:6px">
                         <select id="rc-aux-model" style="flex:1"><option value="">（跟随主模型，不省这份钱）</option></select>
-                        <button id="rc-aux-refresh-btn" type="button" title="从所选供应商刷新模型列表" style="flex:0 0 44px;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size:18px;cursor:pointer;line-height:1">↻</button>
+                        <button id="rc-aux-refresh-btn" type="button" title="从所选供应商刷新模型列表" style="flex:0 0 44px;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:8px;color:var(--accent);font-size: 16px;cursor:pointer;line-height:1">↻</button>
                     </div>
                     <div class="tts-tip" id="rc-aux-tip">摘要和记忆提取这类后台活走这个模型，主对话不受影响。留空 = 跟随主模型。</div>
                 </div>
@@ -465,7 +472,7 @@
                 </div>
                 <div class="tts-field">
                     <div style="display:flex;gap:8px;align-items:center">
-                        <button id="rc-stt-save-btn" type="button" style="background:linear-gradient(135deg,#7c5cff,#a78bfa);border:none;border-radius:8px;color:#fff;font-size:12px;padding:6px 12px;cursor:pointer;white-space:nowrap">保存语音识别设置</button>
+                        <button id="rc-stt-save-btn" type="button" style="background:linear-gradient(135deg,#7c5cff,#a78bfa);border:none;border-radius:8px;color:#fff;font-size: 11px;padding:6px 12px;cursor:pointer;white-space:nowrap">保存语音识别设置</button>
                         <span id="rc-stt-tip" class="tts-tip" style="margin:0"></span>
                     </div>
                 </div>
@@ -566,6 +573,13 @@
                         <input id="music-search-input" class="music-search-input" type="text"
                                placeholder="想听什么？搜歌名 / 歌手…" autocomplete="off">
                         <button id="music-search-btn" class="music-search-go">搜索</button>
+                    </div>
+                    <div id="music-source-tabs" class="music-source-tabs">
+                        <button class="music-src-tab active" data-src="">全部</button>
+                        <button class="music-src-tab" data-src="kuwo">酷我</button>
+                        <button class="music-src-tab" data-src="netease">网易云</button>
+                        <button class="music-src-tab" data-src="kugou">酷狗</button>
+                        <button class="music-src-tab" data-src="ximalaya">喜马拉雅</button>
                     </div>
                     <div id="music-search-results" class="model-list music-results">
                         <div style="text-align:center;color:#8888aa;padding:22px">在上方搜索你喜欢的歌，点「播放」直接听</div>
@@ -758,7 +772,7 @@
                         <input id="workspace-path-input" class="music-search-input"
                                placeholder="D:\projects\my-project 或 /sdcard/Download" style="background:#14142c;border:1px solid rgba(124,92,255,0.4);border-radius:10px;height:42px;padding:0 12px">
                         <button id="workspace-browse-btn" type="button" title="选择常用目录"
-                                style="flex:0 0 44px;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:10px;color:var(--accent);font-size:18px;cursor:pointer;line-height:1">📁</button>
+                                style="flex:0 0 44px;background:rgba(124,92,255,0.15);border:1px dashed rgba(124,92,255,0.5);border-radius:10px;color:var(--accent);font-size: 16px;cursor:pointer;line-height:1">📁</button>
                     </div>
                     <div class="tts-tip">电脑端可直接粘贴完整路径（如 D:\AI\dabai）；手机端可从下方常用目录选择</div>
                 </div>

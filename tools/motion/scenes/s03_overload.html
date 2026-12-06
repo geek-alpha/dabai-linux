@@ -1,0 +1,170 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":5,"fps":30,"size":"1920x1080"}'>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<script src="../lib/glsl.js"></script>
+<script src="../lib/engine.js"></script>
+<script>
+// 镜头 03 / OVERLOAD —— 机位一路压到岩壳表面，熔岩过载，末尾闪白转场。
+// 情绪靠三样东西堆：极近的压迫感、逐帧加剧的震屏、结尾那一下过曝。
+window.SCENE = {
+  frag: `
+float easeIn(float x){ return x*x*x; }
+float easeInOut(float x){ return x*x*(3.0-2.0*x); }
+
+float coreSDF(vec3 p, float t){
+  vec3 q = p * vec3(1.0, 1.07, 0.96);
+  float d = length(q) - 0.66;
+  d += 0.086 * snoise3(p * 2.6 + vec3(0.0, t * 0.24, t * 0.10));
+  d += 0.024 * snoise3(p * 8.6 - vec3(t * 0.46, 0.0, 0.0));
+  // 过载时外壳整体膨胀，球像在被内部压力顶开
+  d -= 0.030 * smoothstep(1.0, 4.6, t);
+  return d;
+}
+
+float map(vec3 p, float t){ return coreSDF(p, t); }
+
+float crackMask(vec3 p, float t, float heat){
+  float n1 = fbm3(p * 6.4 + vec3(0.0, t * 0.22, 0.0), 4);
+  float n2 = fbm3(p * 14.5 - vec3(t * 0.12, 0.0, 0.0), 3);
+  float e1 = mix(20.0, 11.0, heat);
+  float e2 = mix(30.0, 17.0, heat);
+  float r1 = pow(clamp(1.0 - abs(n1 * 2.0 - 1.0), 0.0, 1.0), e1);
+  float r2 = pow(clamp(1.0 - abs(n2 * 2.0 - 1.0), 0.0, 1.0), e2);
+  return clamp(r1 * 1.15 + r2 * 0.60, 0.0, 1.0);
+}
+
+float intactShell(vec3 p, float heat){
+  float n1 = fbm3(p * 1.30 + vec3(11.3, 7.1, 3.7), 3);
+  float n2 = fbm3(p * 2.10 + vec3(3.3, 9.7, 1.1), 3);
+  float n3 = fbm3(p * 3.90 + vec3(7.7, 2.2, 5.5), 3);
+  float n = n1 * 0.54 + n2 * 0.31 + n3 * 0.15;
+  float thr = mix(0.48, 0.34, heat);
+  return smoothstep(thr, thr + 0.22, n);
+}
+
+float density(vec3 p, float t){
+  float r = length(p.xz);
+  float ring = exp(-pow((r - 1.25) * 3.6, 2.0)) * 1.00
+             + exp(-pow((r - 1.95) * 3.0, 2.0)) * 0.45;
+  ring *= exp(-pow(p.y * 3.4, 2.0));
+  float n = warpedFbm(p * 1.75 + vec3(0.0, t * 0.12, 0.0), 4, 1.60);
+  return ring * pow(clamp(n, 0.0, 1.0), 2.2) * 5.0;
+}
+
+vec3 coreNormal(vec3 p, float t){
+  vec2 e = vec2(0.0009, 0.0);
+  return normalize(vec3(
+    map(p + e.xyy, t) - map(p - e.xyy, t),
+    map(p + e.yxy, t) - map(p - e.yxy, t),
+    map(p + e.yyx, t) - map(p - e.yyx, t)));
+}
+
+vec3 shadeCore(vec3 p, vec3 n, vec3 rd, float t, float heat){
+  vec3 dn = vec3(snoise3(p * 26.0), snoise3(p * 26.0 + 17.3), snoise3(p * 26.0 + 41.7));
+  n = normalize(n + dn * 0.16);
+
+  vec3 rock = vec3(0.0012, 0.0008, 0.0007);
+  vec3 lava = kelvin(mix(1620.0, 2200.0, heat)) * mix(2.8, 3.8, heat);
+
+  float crack = crackMask(p, t, heat);
+  float intact = intactShell(p, heat);
+
+  vec3 col = rock;
+  col += lava * crack * intact;
+  col += kelvin(1250.0) * (0.06 + 0.45 * heat) * intact;
+
+  float rim = pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 6.0);
+  col += kelvin(8000.0) * rim * 0.12;
+
+  vec3 L = normalize(vec3(-0.5, 0.82, 0.42));
+  col += kelvin(3300.0) * 0.022 * max(dot(n, L), 0.0) * (0.1 + 0.9 * crack);
+  return col;
+}
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec2 uv = (fc - 0.5 * uRes) / uRes.y;
+  uv = lensDistort(uv, 0.08);
+
+  float prog = clamp(uTime / 5.0, 0.0, 1.0);
+  float e = easeIn(prog);
+  float heat = smoothstep(0.0, 3.4, uTime);
+
+  // 震屏：随过载加剧。频率用两个不整除的比值，避免看起来像规律抖动
+  float shake = smoothstep(2.0, 4.8, uTime) * 0.020;
+  uv += vec2(snoise3(vec3(0.0, 0.0, uTime * 31.0)),
+             snoise3(vec3(7.7, 1.3, uTime * 27.0))) * shake;
+
+  float roll = 0.012 * (e - 0.5) + 0.006 * sin(uTime * 0.9);
+  uv = rot2(roll) * uv;
+
+  // 一路压到表面：4.35 → 1.42，进度用立方缓入，最后半秒是"冲向它"
+  vec3 ta = vec3(0.0, 0.02, 0.0);
+  vec3 ro = vec3(mix(0.0, 0.22, e), mix(0.18, 0.34, e), mix(4.35, 1.42, e));
+  ro.x += 0.030 * snoise3(vec3(0.0, 0.0, uTime * 0.9));
+  ro.y += 0.024 * snoise3(vec3(3.1, 1.0, uTime * 0.8));
+
+  vec3 rd = rayDir(uv, ro, ta, 1.62);
+
+  float jitter = (hash12(fc + fract(uTime) * 91.7) - 0.5) * 0.05;
+
+  float td = max(jitter, 0.02);
+  float hit = -1.0;
+  float glow = 0.0;
+
+  for (int i = 0; i < 130; i++){
+    vec3 p = ro + rd * td;
+    float d = map(p, uTime);
+    if (d < 0.0006 * td){ hit = td; break; }
+    float den = density(p, uTime);
+    glow += den * (1.0 / (1.0 + 0.9 * td * td)) * 0.028;
+    td += max(d * 0.80, 0.004);
+    if (td > 9.0) break;
+  }
+
+  vec3 col = vec3(0.0);
+  if (hit > 0.0){
+    vec3 p = ro + rd * hit;
+    col = shadeCore(p, coreNormal(p, uTime), rd, uTime, heat);
+  }
+  col += kelvin(2100.0) * glow * 1.25;
+
+  // 结尾过曝：给 04 一个干净的切点。smoothstep 末段拉得很短，是"炸"不是"亮"
+  float flash = smoothstep(4.35, 4.88, uTime);
+  col += kelvin(3000.0) * pow(flash, 2.2) * 3.2;
+
+  vec2 sq = floor(fc * 0.55);
+  float star = step(0.9997, hash12(sq + 7.31));
+  col += vec3(0.55, 0.68, 1.0) * star * mix(0.2, 1.0, hash12(sq)) * (1.0 - flash);
+
+  outColor = vec4(col, 1.0);
+}`,
+  post: {
+    exposure: 1.30,
+    bloom: 0.55,
+    ca: 0.0130,
+    vignette: 1.18,
+    grain: 0.016,
+    halation: 0.38,
+    fade: 1.0,
+    threshold: 0.95,
+    knee: 0.30,
+    tint: [1.0, 0.985, 0.968]
+  }
+};
+
+Engine.init(Object.assign({
+  width: 1920, height: 1080, ssaa: 1, bloomLevels: 4,
+  frag: window.SCENE.frag
+}, { post: window.SCENE.post }));
+</script>
+</body>
+</html>

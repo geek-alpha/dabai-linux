@@ -178,6 +178,11 @@ def failed_steps(repo: str, run_id: int, token: str) -> str:
 
 
 def main() -> int:
+    try:  # Windows 控制台默认 GBK，print ✔ 会 UnicodeEncodeError 崩；只加容错不改编码，否则按 locale 解码的调用方会失败
+        sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description="盯发行版 workflow 直到 release 落地")
     ap.add_argument("tag", help="要盯的 tag，如 v1.0.6")
     ap.add_argument("--repo", default="geek-alpha/dabai-linux")

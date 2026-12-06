@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="motion" content='{"duration":13,"fps":24,"size":"1440x1080"}'>
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="../../lib/film.js"></script>
+<script src="../../lib/figure.js"></script>
+<script>
+const cv = document.getElementById('c');
+const c = FILM.setup(cv, 24);
+const W = FILM.W, H = FILM.H;
+const P = FILM.PAL;
+const GY = 962;
+
+// ---------- 街道 ----------
+
+function street(ctx, t) {
+  const g = ctx.createLinearGradient(0, 0, 0, GY);
+  g.addColorStop(0, '#c6c0b1');
+  g.addColorStop(0.75, P.paper);
+  g.addColorStop(1, '#d6d0c1');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, GY);
+
+  // 房子剪影：一排参差不齐的黑块，城市压在人头顶
+  const houses = [[-30, 300, 220], [200, 250, 176], [376, 344, 238],
+    [598, 272, 196], [788, 320, 262], [1028, 244, 186], [1206, 312, 240]];
+  for (const h of houses) {
+    ctx.fillStyle = '#3c3c37';
+    ctx.fillRect(h[0], GY - h[1], h[2], h[1]);
+    ctx.fillStyle = '#57574f';
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 2; c++) {
+        ctx.fillRect(h[0] + 26 + c * 82, GY - h[1] + 40 + r * 72, 46, 46);
+      }
+    }
+  }
+
+  ctx.fillStyle = '#b3ad9e';
+  ctx.fillRect(0, GY, W, H - GY);
+  ctx.strokeStyle = P.ink;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, GY);
+  ctx.lineTo(W, GY);
+  ctx.stroke();
+
+  // 路面接缝
+  ctx.strokeStyle = '#9c9688';
+  ctx.lineWidth = 4;
+  for (let i = 0; i < 9; i++) {
+    ctx.beginPath();
+    ctx.moveTo(60 + i * 168, GY);
+    ctx.lineTo(20 + i * 168, H);
+    ctx.stroke();
+  }
+}
+
+function lamp(ctx, lx) {
+  ctx.fillStyle = P.ink;
+  ctx.fillRect(lx - 9, GY - 322, 18, 322);
+  ctx.fillRect(lx - 9, GY - 330, 66, 15);
+  ctx.beginPath();
+  ctx.moveTo(lx + 38, GY - 315);
+  ctx.lineTo(lx + 82, GY - 315);
+  ctx.lineTo(lx + 70, GY - 366);
+  ctx.lineTo(lx + 50, GY - 366);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function lampGlow(ctx, lx) {
+  const lg = ctx.createRadialGradient(lx + 56, GY - 340, 12, lx + 56, GY - 340, 210);
+  lg.addColorStop(0, 'rgba(255,252,238,0.44)');
+  lg.addColorStop(1, 'rgba(255,252,238,0)');
+  ctx.fillStyle = lg;
+  ctx.fillRect(lx - 200, GY - 560, 520, 460);
+}
+
+// ---------- 人物 ----------
+
+function hero(ctx, t) {
+  const y = GY - Math.abs(Math.sin(t * 1.1 * 2.2 * 6.2832)) * 6;
+  const pose = FIG.walk(t * 1.1, 2.2);
+  pose.x = 1210 - t * 58;
+  pose.y = y;
+  pose.s = 1.18;
+  pose.headTilt = 0.06;
+  pose.eye = t > 4.4 ? 2 : 0.85;
+  pose.mouth = t > 4.4 ? 'open' : 'line';
+
+  // 手一直在无意识地拧：这是他唯一还记得的动作
+  const flick = Math.sin(t * 7.1) * 0.5 + Math.sin(t * 11.7) * 0.3;
+  pose.armR = [0.36 + flick * 0.5, 0.18 + flick * 0.7];
+  FIG.draw(ctx, pose);
+
+  // 拧向路人的那一瞬间，整条手臂弹出去
+  if (t > 5.4 && t < 7.2) {
+    const k = Math.sin(Math.min(1, (t - 5.4) / 1.8) * 3.1416);
+    ctx.save();
+    ctx.translate(pose.x + 24, y - 250);
+    FIG.tube(ctx, { x: 0, y: 0 }, { x: 150 * k, y: 22 * k }, 21, P.ink);
+    FIG.disc(ctx, 150 * k, 22 * k, 13, 13, 0, P.paper);
+    ctx.restore();
+  }
+}
+
+function passerby(ctx, t) {
+  if (t < 3.2 || t > 8.2) return;
+  let x = 210 + t * 72;
+  if (t > 6.0) x -= (t - 6.0) * 260;      // 吓跑
+  if (x < -260) return;
+  const pose = FIG.walk(t * 1.6, 2.4);
+  pose.x = x;
+  pose.y = GY + Math.abs(Math.sin(t * 1.6 * 2.4 * 6.2832)) * 5;
+  pose.s = 1.06;
+  pose.hat = false;
+  pose.headTilt = t > 5.6 ? -0.24 : 0.04;
+  pose.eye = t > 5.6 ? 2 : 1;
+  pose.mouth = t > 5.6 ? 'open' : 'line';
+  pose.armL = [-0.5, -0.2];
+  pose.armR = [0.5, 0.2];
+  FIG.draw(ctx, pose);
+
+  // 胸前的纽扣：全片唯一被"拧"的东西
+  if (t < 6.0) {
+    FIG.disc(ctx, x, GY - 210, 6.5, 6.5, 0, P.paper);
+  }
+}
+
+function cop(ctx, t) {
+  if (t < 8.0) return;
+  const walkT = Math.min(t, 10.0);
+  let x = 120 + (walkT - 8.0) * 210;
+  if (t > 10.2) x = 330 + (t - 10.2) * 150;
+  const pose = FIG.walk(t * 1.3, 2.0);
+  pose.x = x;
+  pose.y = GY;
+  pose.s = 1.42;
+  pose.hat = false;               // 换成头盔
+  pose.brow = -0.55;
+  pose.eye = 0.6;
+  pose.mouth = 'frown';
+  // 一只手死死抓住对方
+  if (t > 9.6) { pose.armR = [0.95, 0.42]; }
+  FIG.draw(ctx, pose);
+
+  // 尖顶盔
+  const hx = x, hy = GY - 372;
+  ctx.fillStyle = P.ink;
+  ctx.beginPath();
+  ctx.moveTo(hx - 46, hy + 26);
+  ctx.lineTo(hx + 46, hy + 26);
+  ctx.lineTo(hx + 30, hy - 34);
+  ctx.lineTo(hx - 30, hy - 34);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillRect(hx - 54, hy + 22, 108, 16);
+  ctx.beginPath();
+  ctx.arc(hx, hy - 36, 9, 0, 6.2832);
+  ctx.fill();
+
+  // 警徽：他伸手去拧的就是这颗
+  if (t > 9.0 && t < 10.6) {
+    ctx.save();
+    ctx.fillStyle = P.paper;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = i / 10 * 6.2832 - 1.5708;
+      const rr = i % 2 ? 7 : 17;
+      const px = x - 26 + Math.cos(a) * rr, py = GY - 250 + Math.sin(a) * rr;
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ---------- 时间轴 ----------
+
+function titleCard(ctx, t, text, w) {
+  ctx.fillStyle = '#07070a';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.globalAlpha = FILM.smooth(t / 0.26);
+  ctx.strokeStyle = 'rgba(226,220,204,0.48)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.ellipse(W / 2, H / 2, w || 340, 150, 0, 0, 6.2832);
+  ctx.stroke();
+  ctx.font = '42px "SimSun",serif';
+  ctx.fillStyle = 'rgba(230,224,210,0.95)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, W / 2, H / 2);
+  ctx.restore();
+}
+
+function scene(ctx, t) {
+  if (t < 1.2) { titleCard(ctx, t, '下班了。'); return; }
+  const lt = t - 1.2;
+
+  street(ctx, lt);
+  lamp(ctx, 430);
+  lamp(ctx, 1150);
+
+  passerby(ctx, lt);
+  hero(ctx, lt);
+  cop(ctx, lt);
+
+  lampGlow(ctx, 430);
+  lampGlow(ctx, 1150);
+
+  // 收尾：光圈合拢，这一天的口子关上
+  const out = lt - 10.6;
+  if (out > 0) {
+    const k = FILM.smooth(out / 1.5);
+    FILM.iris(ctx, 700, 700, 1200 * (1 - k), 90);
+  }
+}
+
+window.__seek = (ms) => {
+  const t = ms / 1000;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, W, H);
+  scene(c, t);
+  FILM.finish(t);
+};
+window.__seek(0);
+</script>
+</body>
+</html>

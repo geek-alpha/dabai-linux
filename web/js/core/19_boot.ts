@@ -29,10 +29,17 @@ export default (function init(App: AppKernel) {
 
     // 始终初始化3D场景（低功耗模式也需要渲染角色形象）
     App.initThree();
-    // 默认态 = 非透明全屏：不等模型加载完就能直接对话；全屏静默停掉 3D 帧循环
-    // （省电、手机不发热）。锁屏模式保持原样 —— 锁屏本就是「界面收起、仅语音」。
-    if (localStorage.getItem(App.LOCK_KEY) !== '1' && App.setChatFullscreen) {
-      App.setChatFullscreen(true);
+    // 默认态 = 全屏透明（◍）：铺满屏幕但渲染不停 —— 角色就在对话层后面，进站即见。
+    // 不能默认非透明全屏（⤢）：那条路会把 00_quiet 总闸打上，3D 帧循环整个停掉，
+    // 进来看到的就是一块没角色的黑屏 —— 那正是要避免的观感。
+    // 上次的选择优先；没记录时按透明全屏。锁屏模式保持原样（界面收起、仅语音）。
+    if (localStorage.getItem(App.LOCK_KEY) !== '1') {
+      const savedView = localStorage.getItem('dabai.chatView');
+      if (savedView === 'fs' && App.setChatFullscreen) {
+        App.setChatFullscreen(true);
+      } else if (savedView !== 'plain' && App.setChatGhost) {
+        App.setChatGhost(true);
+      }
     }
     App.restoreSceneState();
     setTimeout(() => {
@@ -62,6 +69,8 @@ export default (function init(App: AppKernel) {
     // 自动加载模型：优先按服务端当前激活的角色卡片配置加载（单系统模式：
     // 所有设备共享同一角色设定），否则恢复上次模型，否则加载列表第一个
     const activeCard: any = await App.restoreActiveRoleCard();
+    // 唤醒词跟着角色卡片走：没有卡片就用上次的/默认词
+    if ((App as any).wakeStart) (App as any).wakeStart(activeCard && activeCard.wake_word);
     // 恢复活动卡片的专属动作配置（未配置 → 执行全部动作）
     if (activeCard && App.setRoleAnimationConfig) {
       App.setRoleAnimationConfig(activeCard.animations);

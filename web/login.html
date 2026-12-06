@@ -242,6 +242,18 @@
     submit.disabled = true;
     say(isReg ? '正在创建账号…' : '正在登录…', true);
 
+    // 设备标识随登录请求上报，签进 token：同一个账号的手机和电脑各自一个端，
+    // 才能并行跑任务、各收各的回复（见 server 的 _request_device）
+    try {
+      var _dev = localStorage.getItem('dabai.deviceId') || '';
+      if (!/^[A-Za-z0-9_-]{1,32}$/.test(_dev)) {
+        _dev = 'd_' + (Date.now().toString(36) + Math.random().toString(36).slice(2))
+          .replace(/[^A-Za-z0-9]/g, '').slice(0, 20);
+        localStorage.setItem('dabai.deviceId', _dev);
+      }
+      body.device_id = _dev;
+    } catch (e) {}
+
     fetch('/api/auth/' + (isReg ? 'register' : 'login'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
