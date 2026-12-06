@@ -247,18 +247,30 @@ def do_tests(timeout: int) -> None:
     _p("③ 测试（全量）")
     t0 = time.time()
     nproc = os.cpu_count() or 1
-    args = [_python(), "-m", "pytest", "-q", "-x"]
+    # 为什么分两批：有一类用例要真起子进程、真联网、按墙钟等它就绪（peer_social 的
+    # uvicorn、vision 的本地 HTTP 服务）。混进 N 路并行时它们互相抢 CPU 和端口，
+    # 报出来的是机器负载而不是被测代码——2026-12-07 连跑三次全量，每次换一批假失败。
+    # 并行批管覆盖率，串行批（-m serial）管这类必须独占的用例；判据都是真跑，不放弃覆盖。
     if nproc > 2:
-        args += ["-n", "auto"]
-        _p(f"   {nproc} 核 → xdist 并行")
-    try:
-        p = _run(args, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        die(f"测试超过 {timeout}s 没跑完 —— 加 --tests-timeout 放宽，或用 --no-tests 明确跳过")
-    lines = [l for l in (p.stdout or "").splitlines() if l.strip()]
-    _indent("\n".join(lines[-6:]))
-    if p.returncode != 0:
-        die("测试未通过 —— 不发布。失败用例看上面")
+        batches = [(["-m", "not serial", "-n", "auto"],
+                    f"{nproc} 核 → xdist 并行（跳过 serial）")]
+    else:
+        batches = [(["-m", "not serial"], "单核 → 串行（跳过 serial）")]
+    batches.append((["-m", "serial"], "serial 用例 → 串行独占"))
+    for extra, why in batches:
+        _p(f"   {why}")
+        try:
+            p = _run([_python(), "-m", "pytest", "-q", "-x", *extra], timeout=timeout)
+        except subprocess.TimeoutExpired:
+            die(f"测试超过 {timeout}s 没跑完（{why}）—— 加 --tests-timeout 放宽，"
+                "或用 --no-tests 明确跳过")
+        lines = [l for l in (p.stdout or "").splitlines() if l.strip()]
+        _indent("\n".join(lines[-6:]))
+        if p.returncode == 5:  # exit 5 = 没有匹配的用例，不是失败
+            warn(f"{why}：-m 选择器没有匹配到用例")
+            continue
+        if p.returncode != 0:
+            die(f"测试未通过（{why}）—— 不发布。失败用例看上面")
     ok(f"测试全绿（{time.time() - t0:.0f}s）")
 
 

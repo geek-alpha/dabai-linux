@@ -41,6 +41,14 @@ norecursedirs = [
 # 不带 -n 裸跑时这个选项无副作用（已实测）。
 addopts = "--continue-on-collection-errors --dist loadgroup"
 
+# serial：必须独占机器跑的用例（真起子进程 / 真联网 / 按墙钟断言就绪）。
+# deploy/release/publish.py 的测试步骤把它们单独串行跑一遍。混在 N 路并行里时，
+# 它们互相抢 CPU 和端口，报出来的是机器负载而不是被测代码 —— 2026-12-07 连跑
+# 三次全量，每次换一批假失败（flow_parallel 墙钟 / peer_social 子进程 / vision HTTP）。
+markers = [
+    "serial: 必须独占机器跑（真子进程/真网络/墙钟断言），发布流水线里单独串行",
+]
+
 # 测试套就是 tests/：裸跑 pytest 只该收集它。
 # tools/ 与 skills/ 下也散着 *_test.py，但那些是脚本式自测（顶层 sys.exit(0)），
 # 被收集会在导入阶段直接 SystemExit —— 那是 INTERNALERROR，不是收集错误，

@@ -82,6 +82,7 @@ def test_blind_model_refuses(monkeypatch):
     assert not _marks(out), "不支持读图却留了标记 —— 会诱导 agent 注入"
 
 
+@pytest.mark.serial
 def test_http_download(tmp_path, eyes):
     img = tmp_path / "web.png"
     img.write_bytes(_png())
@@ -105,6 +106,7 @@ def test_http_download(tmp_path, eyes):
         srv.server_close()
 
 
+@pytest.mark.serial
 def test_non_image_url_reports_type(tmp_path, eyes):
     (tmp_path / "page.html").write_text("<h1>hi</h1>", encoding="utf-8")
 

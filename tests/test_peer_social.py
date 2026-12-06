@@ -23,10 +23,9 @@ sys.path.insert(0, str(BASE))
 import peer_mesh as pm  # noqa: E402
 import peer_social as ps  # noqa: E402
 
-# 每条用例都要起一个真 uvicorn 子进程：24 路 xdist 同时跑会把机器榨爆，
-# 子进程 30s 内起不来就报 ERROR（fixture 阶段，跟被测逻辑无关）。同组落同一个
-# worker 串行，一次只起一个子进程。
-pytestmark = pytest.mark.xdist_group("peer_social")
+# 每条用例都要起一个真 uvicorn 子进程、走真 HTTP、按墙钟等它就绪。混进 N 路并行时
+# 子进程被抢到起不来，报的是机器负载不是代码。标 serial，发布流水线单独串行跑。
+pytestmark = pytest.mark.serial
 
 BOOTSTRAP = '''
 import json, sys
