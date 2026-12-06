@@ -63,10 +63,17 @@ def _peak_concurrency(base, n, sleep_s, disable_split=False):
 
 def test_llm步骤并行宽度不被flows队列截断(tmp_path):
     """8 个就绪 llm 步骤应能全部同时跑（旧行为被卡在 4）。"""
-    peak, wall, state, ts = _peak_concurrency(tmp_path, n=8, sleep_s=0.3)
+    peak, wall, state, ts = _peak_concurrency(tmp_path / "split", n=8, sleep_s=0.3)
     assert state == "succeeded"
     assert peak >= 6, f"峰值并发只有 {peak}：llm 步骤又被和 tool 挤到同一道闸门了"
-    assert wall < 0.6, f"耗时 {wall:.2f}s 超过单批量级：并行没生效"
+    # 墙钟用同负载对照，不用固定 0.6s：24 路 xdist 满载时，光是调度开销就能把 8 个
+    # 0.3s 步骤推到 0.7s+，固定阈值会随机器负载漂而假失败（2026-12-07 发布流水线实测）。
+    # 回退模式（4 worker）在同一负载下必然跑两批，并行真生效就该明显比它快。
+    _p2, wall_serial, state2, _ts2 = _peak_concurrency(
+        tmp_path / "ctrl", n=8, sleep_s=0.3, disable_split=True)
+    assert state2 == "succeeded"
+    assert wall < wall_serial * 0.9, (
+        f"耗时 {wall:.2f}s 对比同负载回退模式 {wall_serial:.2f}s：并行没生效")
 
 
 def test_快tool步骤不被长llm步骤堵(tmp_path):
