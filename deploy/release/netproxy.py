@@ -66,9 +66,12 @@ def proxy_env() -> dict:
     proxy = detect_proxy()
     if not proxy:
         return {}
+    # NO_PROXY 必须带本机回环：不带的话，子进程里任何打 127.0.0.1 的请求都会
+    # 被送进代理然后卡住（不是报错，是等到超时）——「服务没起来」其实是不通的代理。
     return {
         "HTTPS_PROXY": proxy, "HTTP_PROXY": proxy,
         "https_proxy": proxy, "http_proxy": proxy,
+        "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1",
     }
 
 

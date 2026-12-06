@@ -47,6 +47,16 @@ def _roomier_root():
 
 
 def pytest_configure(config):
+    # 回环请求必须绕过代理：publish.py 用 netproxy 给测试子进程注入 HTTP(S)_PROXY，
+    # 而 peer_social / vision 这些用例要打 127.0.0.1 上的临时服务。走代理就永远等不到
+    # 响应，症状是「子进程没起来」（2026-12-07 发布流水线实测：单跑全绿、走流水线必红）。
+    for k in ("NO_PROXY", "no_proxy"):
+        parts = [p for p in os.environ.get(k, "").split(",") if p]
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in parts:
+                parts.append(host)
+        os.environ[k] = ",".join(parts)
+
     root = _roomier_root()
     if root is None:
         return
