@@ -23,6 +23,11 @@ sys.path.insert(0, str(BASE))
 import peer_mesh as pm  # noqa: E402
 import peer_social as ps  # noqa: E402
 
+# 每条用例都要起一个真 uvicorn 子进程：24 路 xdist 同时跑会把机器榨爆，
+# 子进程 30s 内起不来就报 ERROR（fixture 阶段，跟被测逻辑无关）。同组落同一个
+# worker 串行，一次只起一个子进程。
+pytestmark = pytest.mark.xdist_group("peer_social")
+
 BOOTSTRAP = '''
 import json, sys
 from pathlib import Path
@@ -87,7 +92,7 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _wait(port: int, timeout: float = 30.0) -> None:
+def _wait(port: int, timeout: float = 120.0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -107,7 +112,17 @@ def two_nodes(tmp_path, monkeypatch):
     proc = subprocess.Popen([sys.executable, str(boot), str(tmp_path), str(port), str(BASE)],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        _wait(port)
+        try:
+            _wait(port)
+        except AssertionError as e:
+            # 带上子进程输出：光看「B 实例没起来」分不清是满载慢还是启动就崩了。
+            proc.terminate()
+            try:
+                out = proc.communicate(timeout=5)[0] or b""
+            except Exception:
+                out = b""
+            raise AssertionError(
+                f"{e}；子进程输出：{out.decode('utf-8', 'replace')[-1500:]}") from None
         data_a = _isolate(tmp_path, "a", _free_port(), monkeypatch)
         pm.set_peer("b", f"http://127.0.0.1:{port}", "B")     # 唯一的人工种子
         yield data_a, tmp_path / "b"
